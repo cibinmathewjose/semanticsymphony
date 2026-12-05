@@ -176,6 +176,10 @@ public class MCPClientService {
             }
 
             String resolvedAuthKey = resolveAuthKey(server);
+            if (requiresAuthKey(server) && resolvedAuthKey == null) {
+                logger.warn("MCP server '{}' is unavailable: no configured API key", server.getName());
+                return false;
+            }
             String url = applyQueryAuthIfConfigured(server.getUrl(), server, resolvedAuthKey);
 
             McpSyncClient client = null;
@@ -482,6 +486,7 @@ public class MCPClientService {
         config.setAuthType(resolvedNode.path("authType").asText(null));
         config.setAuthHeaderName(resolvedNode.path("authHeaderName").asText(null));
         config.setAuthKeyRef(resolvedNode.path("authKeyRef").asText(null));
+        config.setSkillName(resolvedNode.path("skillName").asText(null));
         config.setAuthKey(resolvedNode.path("authKey").asText(null));
         config.setAuthQueryParamName(resolvedNode.path("authQueryParamName").asText(null));
 
@@ -511,22 +516,46 @@ public class MCPClientService {
         return config;
     }
 
-    private String resolveAuthKey(MCPClientProperties.ServerConfig server) {
-        if (server == null) {
+    String resolveAuthKey(MCPClientProperties.ServerConfig server) {
+        if (!requiresAuthKey(server)) {
             return null;
         }
         if (server.getAuthKey() != null && !server.getAuthKey().isBlank()) {
             return server.getAuthKey();
         }
         String ref = server.getAuthKeyRef();
-        if (ref == null || ref.isBlank()) {
+        if (ref != null && !ref.isBlank()) {
+            return readAuthKey(ref);
+        }
+        String key = conventionalAuthKey(server.getName());
+        return key != null ? key : conventionalAuthKey(server.getSkillName());
+    }
+
+    private boolean requiresAuthKey(MCPClientProperties.ServerConfig server) {
+        return switch (normalizeAuthType(server)) {
+            case AUTH_TYPE_BEARER, AUTH_TYPE_API_KEY_HEADER, AUTH_TYPE_API_KEY_QUERY -> true;
+            default -> false;
+        };
+    }
+
+    private String conventionalAuthKey(String name) {
+        if (name == null || !name.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")) {
             return null;
         }
+        String suffix = name.toLowerCase(Locale.ROOT).replace('-', '_').replace('.', '_');
+        String key = readAuthKey("api_key_" + suffix);
+        if (key == null) {
+            key = readAuthKey("API_KEY_" + suffix.toUpperCase(Locale.ROOT));
+        }
+        return key != null ? key : readAuthKey(suffix.toUpperCase(Locale.ROOT) + "_API_KEY");
+    }
+
+    private String readAuthKey(String ref) {
         String value = environment.getProperty(ref);
         if (value == null || value.isBlank()) {
             value = System.getenv(ref);
         }
-        return value;
+        return value == null || value.isBlank() ? null : value;
     }
 
     private String applyQueryAuthIfConfigured(String baseUrl, MCPClientProperties.ServerConfig server, String key) {

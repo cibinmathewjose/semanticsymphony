@@ -19,6 +19,7 @@ import org.symphonykernel.FlowItem;
 import org.symphonykernel.FlowJson;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.ai.KnowledgeExecuterFactory;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IPluginLoader;
@@ -170,7 +171,8 @@ public class Symphony extends BaseStep {
             if (flow.Result.equalsIgnoreCase(item.getKey())) {
                 Knowledge knowledge = knowledgeBase.GetByName(item.getName());
                 if (knowledge != null && (knowledge.getType() == org.symphonykernel.QueryType.MCP
-                        || knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
+                    || knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP
+                    || knowledge.getType() == org.symphonykernel.QueryType.AGENTIC)) {
                     return null;
                 }
             }
@@ -264,9 +266,10 @@ public class Symphony extends BaseStep {
         logger.info("Executing Symphony: {} with Payload: {}", item.getName(), item.getPayload());
         
         JsonNode resolverPayload = resolvePayload(item, resolvedValues);
-        if (item.getPayload() == null && (kb.getType() == org.symphonykernel.QueryType.MCP
-                || kb.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
-            resolverPayload = objectMapper.createObjectNode();
+        boolean agentic = kb.getType() == org.symphonykernel.QueryType.AGENTIC;
+        if (item.getPayload() == null && (agentic || kb.getType() == org.symphonykernel.QueryType.MCP
+            || kb.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
+            resolverPayload = agentic ? resolvedValues.get("input") : objectMapper.createObjectNode();
         }
         if (resolverPayload != null) {
             ExecutionContext itemContext = new ExecutionContext(ctx);
@@ -284,7 +287,9 @@ public class Symphony extends BaseStep {
                 throw new IllegalStateException("Could not save the pending approval");
             }
             addResultMap(resolvedValues, item, result);
-            processPrompt(item.getKey().toLowerCase(), resolvedValues, item.SystemPrompt);
+            if (!agentic) {
+                processPrompt(item.getKey().toLowerCase(), resolvedValues, item.SystemPrompt);
+            }
         }
         return null;
     }
@@ -428,6 +433,9 @@ public class Symphony extends BaseStep {
             String result = null;
             if ((systemPrompt.indexOf(JsonTransformer.JSON) >= 0 || systemPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0) &&
                 (userPrompt.indexOf(JsonTransformer.JSON) >= 0 || userPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0)) {
+                if (parsed.AdaptiveCardPrompt == null || parsed.AdaptiveCardPrompt.isBlank()) {
+                    systemPrompt = AnswerFormat.withMarkdownDefault(systemPrompt);
+                }
                 if (_symphony.getTools() != null && _symphony.getTools().length() > 0) {
                     result = azureOpenAIHelper.execute(new LLMRequest(systemPrompt, userPrompt, loadTools(_symphony.getTools()), ctx.getModelName(),true));
                 } else {
@@ -465,6 +473,9 @@ public class Symphony extends BaseStep {
            
             if ((systemPrompt.indexOf(JsonTransformer.JSON) >= 0 || systemPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0) &&
                 (userPrompt.indexOf(JsonTransformer.JSON) >= 0 || userPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0)) {
+                if (parsed.AdaptiveCardPrompt == null || parsed.AdaptiveCardPrompt.isBlank()) {
+                    systemPrompt = AnswerFormat.withMarkdownDefault(systemPrompt);
+                }
                 Flux<String> generatingMsg = Flux.just(streamStatus(ctx, "final_response", "Generating output...", sequence.incrementAndGet()));
                 if (_symphony.getTools() != null && _symphony.getTools().length() > 0) {
                     return generatingMsg.concatWith(

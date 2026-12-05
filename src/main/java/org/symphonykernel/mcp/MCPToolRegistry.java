@@ -12,7 +12,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.symphonykernel.Knowledge;
+import org.symphonykernel.QueryType;
 import org.symphonykernel.core.IknowledgeBase;
+import org.symphonykernel.steps.RESTStep;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -119,7 +121,11 @@ public class MCPToolRegistry {
     private MCPToolDescriptor buildToolDescriptor(Knowledge kb, String description) {
         Map<String, Object> inputSchema = parseInputSchema(kb.getParams());
         String queryType = kb.getType() != null ? kb.getType().name() : "UNKNOWN";
-        return new MCPToolDescriptor(kb.getName(), description, inputSchema, queryType);
+        var descriptor = new MCPToolDescriptor(kb.getName(), description, inputSchema, queryType);
+        if (kb.getType() == QueryType.REST) {
+            descriptor.setReadOnlyHint(RESTStep.isPublicReadOnly(kb, objectMapper));
+        }
+        return descriptor;
     }
 
     private Map<String, Object> parseInputSchema(String params) {

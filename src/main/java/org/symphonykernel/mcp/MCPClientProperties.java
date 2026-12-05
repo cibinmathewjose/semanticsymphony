@@ -86,6 +86,7 @@ public class MCPClientProperties {
         private String authType;
         private String authHeaderName;
         private String authKeyRef;
+        private String skillName;
         private String authKey;
         private String authQueryParamName;
 
@@ -167,6 +168,16 @@ public class MCPClientProperties {
         /** @param authKeyRef key reference used to resolve secrets from env/properties */
         public void setAuthKeyRef(String authKeyRef) {
             this.authKeyRef = authKeyRef;
+        }
+
+        /** @return optional skill identifier used for conventional credential lookup */
+        public String getSkillName() {
+            return skillName;
+        }
+
+        /** @param skillName trusted skill identifier used as a fallback after the MCP server name */
+        public void setSkillName(String skillName) {
+            this.skillName = skillName;
         }
 
         /** @return inline auth key (for local/dev only) */

@@ -37,6 +37,22 @@ public class FlowItem {
      */
     @JsonProperty("SystemPrompt")
     public String SystemPrompt;
+
+    @JsonProperty("UserPrompt")
+    private String userPrompt;
+
+    @JsonProperty("Timeout")
+    private String timeout;
+
+    /** Returns the optional ISO-8601 execution timeout for this agent invocation. */
+    public String getTimeout() {
+        return timeout;
+    }
+
+    /** Returns the configured task for an agentic flow item. */
+    public String getUserPrompt() {
+        return userPrompt;
+    }
     
     /**
      * Gets the name of the flow item.
@@ -208,6 +224,8 @@ public class FlowItem {
 		copy.jsonPath = this.jsonPath;
 		copy.required = this.required;
 		copy.SystemPrompt = this.SystemPrompt;
+        copy.userPrompt = this.userPrompt;
+        copy.timeout = this.timeout;
 		return copy;
 	}
     

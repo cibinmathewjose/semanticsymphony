@@ -34,6 +34,9 @@ public class PersistentWorkflowCheckpointStore implements WorkflowCheckpointStor
             sessionBase.saveRequestDetails(checkpoint.getRequestId(), CHECKPOINT_STEP_NAME, data);
         } catch (Exception ex) {
             logger.error("Failed to persist workflow checkpoint for requestId={}", checkpoint.getRequestId(), ex);
+            if (checkpoint.getAgenticState() != null) {
+                throw new IllegalStateException("Failed to persist agent checkpoint", ex);
+            }
         }
     }
 

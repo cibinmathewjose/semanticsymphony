@@ -5,20 +5,25 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
@@ -27,14 +32,16 @@ import org.symphonykernel.ChatRequest;
 import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
-import org.symphonykernel.QueryType;
+import org.symphonykernel.LLMRequest;
 import org.symphonykernel.UserSession;
 import org.symphonykernel.config.SymphonyConfig;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IknowledgeBase;
+import org.symphonykernel.core.IStep;
 import org.symphonykernel.providers.FileContentProvider;
 import org.symphonykernel.providers.SessionProvider;
 import org.symphonykernel.steps.HumanInLoopStateStore;
+import org.symphonykernel.steps.WorkflowCheckpointStore;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -44,9 +51,9 @@ class DefaultKnowledgeRoutingTest {
     private final KnowledgeGraphBuilder graph = spy(new KnowledgeGraphBuilder());
     private final IknowledgeBase repository = mock(IknowledgeBase.class);
     private final IAIClient ai = mock(IAIClient.class);
-    private final QueryHandler sql = mock(QueryHandler.class);
     private final SessionProvider sessions = mock(SessionProvider.class);
     private final FileContentProvider prompts = mock(FileContentProvider.class);
+    private final HumanInLoopStateStore pending = mock(HumanInLoopStateStore.class);
     private SymphonyConfig config;
 
     @BeforeEach
@@ -63,9 +70,9 @@ class DefaultKnowledgeRoutingTest {
         ReflectionTestUtils.setField(graph, "objectMapper", new ObjectMapper());
         ReflectionTestUtils.setField(graph, "knowledgeBaserepo", repository);
         ReflectionTestUtils.setField(graph, "openAI", ai);
-        ReflectionTestUtils.setField(graph, "queryHandler", sql);
         ReflectionTestUtils.setField(graph, "sessionManager", sessions);
-        ReflectionTestUtils.setField(graph, "humanInLoopStateStore", mock(HumanInLoopStateStore.class));
+        ReflectionTestUtils.setField(graph, "humanInLoopStateStore", pending);
+        ReflectionTestUtils.setField(graph, "workflowCheckpointStore", mock(WorkflowCheckpointStore.class));
     }
 
     @AfterEach
@@ -74,7 +81,7 @@ class DefaultKnowledgeRoutingTest {
     }
 
     @Test
-    void registeredMatchesWinAndUnmatchedQuestionsUseConfiguredDefaults() {
+    void registeredMatchesWinAndAutonomyDeterminesTheFallback() {
         var known = new Knowledge();
         known.setName("known");
         when(repository.GetByName("known")).thenReturn(known);
@@ -82,21 +89,20 @@ class DefaultKnowledgeRoutingTest {
         for (boolean autonomous : List.of(true, false)) {
             config.setAutonomous(autonomous);
             assertThat(route()).isSameAs(known);
-            assertThat(route().getName()).isEqualTo("default-agentic");
+            assertThat(route().getName()).isEqualTo(autonomous ? "dynamic-agentic" : "default-agentic");
         }
         assertThat(config.getDefaultKnowledge()).containsExactly("db", "web", "docs");
-        verifyNoInteractions(sql);
     }
 
     @Test
-    void emptyDefaultsKeepExistingSqlFallbackWithEitherAutonomySetting() {
-        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
-        when(sql.matchSelectQuery("question", null)).thenReturn("SELECT 1");
+    void dynamicAgentIsLastFallbackAndRequiresAutonomy() {
         config.setDefaultKnowledge(List.of());
-        config.setAutonomous(false);
-        assertThat(route().getType()).isEqualTo(QueryType.SQL);
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
+
         config.setAutonomous(true);
-        assertThat(route().getType()).isEqualTo(QueryType.SQL);
+        assertThat(route().getName()).isEqualTo("dynamic-agentic");
+        config.setAutonomous(false);
+        assertThatThrownBy(this::route).hasMessage("No matching knowledge found");
     }
 
     @Test
@@ -108,17 +114,45 @@ class DefaultKnowledgeRoutingTest {
         var ctx = new ExecutionContext();
         ctx.setUsersQuery("Key: known");
         assertThat(graph.identifyIntent(ctx).getKnowledge()).isSameAs(known);
-        verifyNoInteractions(ai, sql);
+        verifyNoInteractions(ai);
     }
 
     @Test
-    void disabledAutonomyUsesDefaultsAfterAnIntentMissInBothModes() {
+    void explicitKeySkipsHistoryClassificationInBothModes() {
+        var request = secondTurn();
+        request.setQuery("Key: known");
+        var known = new Knowledge();
+        known.setName("known");
+        when(repository.GetByName("known")).thenReturn(known);
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(new UserSession());
+        doAnswer(call -> new ChatResponse("key answer")).when(graph).getResponse(any(ExecutionContext.class));
+        doAnswer(call -> Flux.just("key stream")).when(graph).streamResponse(any(ExecutionContext.class));
+
+        assertThat(graph.process(request).getMessage()).isEqualTo("key answer");
+        assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).isEqualTo("key stream");
+        verifyNoInteractions(ai, prompts);
+    }
+
+    @Test
+    void pendingWorkflowTakesPriorityEvenWhenResumeIsUnavailable() {
+        var request = secondTurn();
+        when(pending.getPendingRequestIdBySession("session", "user")).thenReturn("previous");
+
+        assertThat(graph.process(request).getMessage()).contains("pending request could not be resumed");
+        assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).contains("\"stage\":\"resume\"");
+        verify(sessions, never()).getPriorChatHistory(any());
+        verifyNoInteractions(ai, repository, prompts);
+    }
+
+    @Test
+    void unrelatedSecondTurnUsesDefaultsAfterAnIntentMissInBothModes() {
         config.setAutonomous(false);
         var request = secondTurn();
+        when(ai.execute(classifier())).thenReturn("NEW", "uncertain: FOLLOWUP");
         when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
                 .thenReturn("intent prompt");
         when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
-        when(sessions.createUserSession(request)).thenReturn(new UserSession());
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(new UserSession());
         doAnswer(call -> {
             ExecutionContext ctx = call.getArgument(0);
             assertThat(ctx.getKnowledge().getName()).isEqualTo("default-agentic");
@@ -133,8 +167,7 @@ class DefaultKnowledgeRoutingTest {
         assertThat(graph.process(request).getMessage()).isEqualTo("default answer");
         assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).isEqualTo("default stream");
         verify(ai, times(2)).evaluatePrompt("intent prompt");
-        verify(ai, never()).evaluatePrompt(startsWith("Decide whether the user message"));
-        verifyNoInteractions(sql);
+        verify(ai, times(2)).execute(classifier());
     }
 
     private Knowledge route() {
@@ -147,6 +180,7 @@ class DefaultKnowledgeRoutingTest {
     void secondTurnUsesRegisteredKnowledgeInBothResponseModes() {
         config.setAutonomous(false);
         var request = secondTurn();
+        when(ai.execute(classifier())).thenReturn("NEW").thenThrow(new IllegalStateException("Classifier unavailable"));
         request.setPayload("model=selected-model");
         request.addContextInfo("material", "123");
         when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
@@ -156,7 +190,7 @@ class DefaultKnowledgeRoutingTest {
         when(repository.GetByName("known")).thenReturn(configured);
         when(ai.evaluatePrompt("intent prompt")).thenReturn("known");
         var current = new UserSession();
-        when(sessions.createUserSession(request)).thenReturn(current);
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
         doAnswer(call -> {
             ExecutionContext ctx = call.getArgument(0);
             assertThat(ctx.getKnowledge()).isSameAs(configured);
@@ -175,25 +209,122 @@ class DefaultKnowledgeRoutingTest {
         request.setPayload("model=selected-model");
         assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).isEqualTo("configured stream");
         assertThat(current.getKnowldgeName()).isEqualTo("known");
-        verify(ai, never()).evaluatePrompt(startsWith("Decide whether the user message"));
-        verifyNoInteractions(sql);
+        verify(ai, times(2)).execute(classifier());
     }
 
     @Test
-    void registeredMissPreservesFollowupWithoutCreatingANewExecutionSession() {
-        config.setDefaultKnowledge(List.of());
+    void answeredFollowupBypassesAllKnowledgeAndTools() throws Exception {
         var request = secondTurn();
-        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
-            .thenReturn("intent prompt");
-        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
-        doReturn(new ChatResponse("follow-up answer")).when(graph).getFollowupResponse(request);
-        doReturn(Flux.just("follow-up stream")).when(graph).streamFollowupResponse(request);
+        var factory = mock(KnowledgeExecuterFactory.class);
+        ReflectionTestUtils.setField(graph, "knowledgeExecuterFactory", factory);
+        String answer = "**Previous question:** Which material?";
+        when(ai.execute(classifier())).thenReturn("FOLLOWUP");
+        when(ai.execute(historyAnswer())).thenAnswer(call -> {
+            LLMRequest prompt = call.getArgument(0);
+            assertThat(prompt.getTools()).isNull();
+            assertThat(prompt.getSystemMessage()).contains("Markdown string", "answer field", "Keep the outer JSON unchanged");
+            assertThat(prompt.getUserPrompt()).contains("Which material?", "\"question\":\"question\"");
+            return new ObjectMapper().createObjectNode().put("answer", answer).toString();
+        });
+        var current = new UserSession();
+        when(sessions.createUserSession(eq(request), any(String.class))).thenAnswer(call -> {
+            String id = call.getArgument(1);
+            assertThat(id).isNotEqualTo("previous");
+            current.setRequestId(id);
+            return current;
+        });
 
-        assertThat(graph.process(request).getMessage()).isEqualTo("follow-up answer");
-        assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).isEqualTo("follow-up stream");
-        verify(ai, times(2)).evaluatePrompt("intent prompt");
+        var sync = graph.process(request);
+        assertThat(sync.getMessage()).isEqualTo(answer);
+        assertThat(sync.getStatusCode()).isEqualTo("SUCCESS");
+        var events = graph.streamProcess(request).collectList().block(Duration.ofSeconds(1));
+        assertThat(events).hasSize(1);
+        var event = new ObjectMapper().readTree(events.get(0));
+        assertThat(event.path("stage").asText()).isEqualTo("followup");
+        assertThat(event.path("content").asText()).isEqualTo(answer);
+        assertThat(event.path("requestId").asText()).isNotEqualTo(sync.getRequestId());
+        verify(sessions).updateUserSession(current, sync);
+        verify(sessions).updateUserSession(current, answer, "SUCCESS");
         verify(sessions, never()).createUserSession(any(ChatRequest.class));
-        verifyNoInteractions(sql);
+        verify(sessions, never()).getChatHistory(any());
+        verifyNoInteractions(repository, prompts, factory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"known", "default-agentic", "dynamic-agentic"})
+    void followupMissUsesNormalRoutingInBothModes(String expectedRoute) {
+        config.setAutonomous("dynamic-agentic".equals(expectedRoute));
+        var request = secondTurn();
+        request.setPayload("model=selected-model");
+        request.addContextInfo("material", "123");
+        var current = new UserSession();
+        var known = new Knowledge();
+        known.setName("known");
+        when(repository.GetByName("known")).thenReturn(known);
+        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
+                .thenReturn("intent prompt");
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("known".equals(expectedRoute) ? "known" : "NONE");
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
+        when(ai.execute(classifier())).thenReturn("FOLLOWUP");
+        when(ai.execute(historyAnswer())).thenReturn("{\"answer\":null}", "", "{\"answer\":\"partial\"} extra")
+                .thenThrow(new IllegalStateException("Model unavailable"));
+        doAnswer(call -> new ChatResponse("routed answer")).when(graph).getResponse(any(ExecutionContext.class));
+        doAnswer(call -> Flux.just("routed content")).when(graph).streamResponse(any(ExecutionContext.class));
+
+        assertThat(graph.process(request).getMessage()).isEqualTo("routed answer");
+        for (int i = 0; i < 3; i++) {
+            request.setPayload("model=selected-model");
+            assertThat(graph.streamProcess(request).collectList().block(Duration.ofSeconds(2))).containsExactly("routed content");
+        }
+        verify(graph).getResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
+        verify(graph, times(3)).streamResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
+        verify(sessions, times(4)).createUserSession(eq(request), any(String.class));
+        verify(sessions, never()).updateUserSession(eq(current), any(ChatResponse.class));
+        verify(sessions, never()).updateUserSession(eq(current), any(String.class), any(String.class));
+    }
+
+    private boolean isFallbackContext(ExecutionContext ctx, String expectedRoute) {
+        return ctx != null && expectedRoute.equals(ctx.getKnowledge().getName())
+                && "selected-model".equals(ctx.getModelName()) && "question".equals(ctx.getUsersQuery())
+                && "123".equals(ctx.getVariables().path("material").asText());
+    }
+
+    @Test
+    void asyncFollowupFallbackCompletesTheSameRequest() {
+        var request = secondTurn();
+        request.setKey("ASYNC_CHAT");
+        var current = new UserSession();
+        current.setRequestId("async-turn");
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
+        when(ai.execute(classifier())).thenReturn("FOLLOWUP");
+        when(ai.execute(historyAnswer())).thenReturn("{\"answer\":null}");
+        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
+                .thenReturn("intent prompt");
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
+        var factory = mock(KnowledgeExecuterFactory.class);
+        var step = mock(IStep.class);
+        when(factory.getExecuter(any(Knowledge.class))).thenReturn(step);
+        when(step.getResponse(any(ExecutionContext.class))).thenReturn(new ChatResponse("fallback answer"));
+        ReflectionTestUtils.setField(graph, "knowledgeExecuterFactory", factory);
+        graph.init();
+        try {
+            var pendingResponse = graph.process(request);
+            assertThat(pendingResponse.getStatusCode()).isEqualTo("PROCESSING");
+            assertThat(pendingResponse.getRequestId()).isEqualTo("async-turn");
+            verify(step, timeout(2000)).getResponse(argThat(ctx -> ctx != null
+                    && "async-turn".equals(ctx.getRequestId()) && "dynamic-agentic".equals(ctx.getKnowledge().getName())));
+            verify(sessions).createUserSession(eq(request), any(String.class));
+        } finally {
+            graph.cleanup();
+        }
+    }
+
+    private LLMRequest classifier() {
+        return argThat(req -> req != null && req.getSystemMessage().startsWith("Classify the JSON question"));
+    }
+
+    private LLMRequest historyAnswer() {
+        return argThat(req -> req != null && req.getSystemMessage().startsWith("Answer the JSON question"));
     }
 
     private ChatRequest secondTurn() {
@@ -208,7 +339,7 @@ class DefaultKnowledgeRoutingTest {
         previous.setStatus("SUCCESS");
         previous.setBotResponse("Which material?");
         when(sessions.getRequest("previous")).thenReturn(previous);
-        when(ai.evaluatePrompt(startsWith("Decide whether the user message"))).thenReturn("FOLLOWUP");
+        when(sessions.getPriorChatHistory(request)).thenReturn(List.of(new AssistantMessage("Which material?")));
         return request;
     }
 }

@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -21,6 +22,32 @@ import io.modelcontextprotocol.spec.McpSchema;
 
 class MCPClientServiceTest {
     private final MCPClientService service = new MCPClientService();
+
+    @Test
+    void resolvesCredentialByServerThenSkillAndHonorsExplicitReference() {
+        var environment = new MockEnvironment()
+                .withProperty("api_key_sample_tool", "server-key")
+                .withProperty("SAMPLE_SKILL_API_KEY", "skill-key")
+                .withProperty("CUSTOM_KEY", "explicit-key");
+        ReflectionTestUtils.setField(service, "environment", environment);
+        var server = new MCPClientProperties.ServerConfig();
+        server.setName("sample-tool");
+        server.setSkillName("sample.skill");
+        server.setAuthType("bearerToken");
+        assertThat(service.resolveAuthKey(server)).isEqualTo("server-key");
+        environment.setProperty("api_key_sample_tool", "  ");
+        assertThat(service.resolveAuthKey(server)).isEqualTo("skill-key");
+        environment.setProperty("API_KEY_SAMPLE_TOOL", "uppercase-key");
+        assertThat(service.resolveAuthKey(server)).isEqualTo("uppercase-key");
+        server.setAuthKeyRef("CUSTOM_KEY");
+        assertThat(service.resolveAuthKey(server)).isEqualTo("explicit-key");
+        server.setAuthKeyRef("NO_TEST_MCP_CREDENTIAL_45F0");
+        assertThat(service.resolveAuthKey(server)).isNull();
+        server.setAuthKey("legacy-key");
+        assertThat(service.resolveAuthKey(server)).isEqualTo("legacy-key");
+        server.setAuthType("none");
+        assertThat(service.resolveAuthKey(server)).isNull();
+    }
 
     @Test
     void discoveryRejectsPaginationBeyondTheConfiguredLimit() {

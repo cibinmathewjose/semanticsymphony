@@ -519,7 +519,7 @@ List<MCPToolDescriptor> tools = toolRegistry.getAllTools();
 
 ## Database Intelligence
 
-The DatabaseStep provides natural language to SQL conversion with schema introspection.
+`DatabaseStep` generates SQL from natural language using either JDBC schema introspection or a [named JSON catalog](DEVELOPER_DOCUMENTATION.md#json-backed-database-knowledge).
 
 ### Example 1: Natural Language SQL Query
 
@@ -530,7 +530,7 @@ The DatabaseStep provides natural language to SQL conversion with schema introsp
   "type": "Database",
   "description": "Query the sales database using natural language",
   "data": {
-    "dbName": "salesdb",
+    "dbname": "salesdb",
     "maxRows": 100
   }
 }
@@ -548,7 +548,7 @@ symphony.db.salesdb.driver-class-name=org.postgresql.Driver
 ```java
 ChatRequest request = new ChatRequest();
 request.setQuery("Show me the top 10 customers by revenue last quarter");
-// The LLM will introspect the schema and generate appropriate SQL
+// DatabaseStep loads the schema and asks the LLM to generate SQL.
 ChatResponse response = agent.process(request);
 ```
 

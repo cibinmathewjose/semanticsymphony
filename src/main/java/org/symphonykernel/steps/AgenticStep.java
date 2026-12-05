@@ -29,11 +29,62 @@ public class AgenticStep extends BaseStep {
     @Autowired
     private AgenticPlanner agenticPlanner;
 
+    @Autowired
+    private WorkflowCheckpointStore checkpointStore;
+
+    @Autowired
+    private HumanInLoopStateStore inputStore;
+
     @Override
     public ChatResponse getResponse(ExecutionContext ctx) {
         logger.info("Executing AgenticStep for: {}", ctx.getName());
         ChatResponse response = agenticPlanner.execute(ctx);
+        if (response instanceof AgenticPlanner.Pause pause) {
+            return persistPause(ctx, pause);
+        }
         saveFinalResult(ctx, response);
+        return response;
+    }
+
+    private ChatResponse persistPause(ExecutionContext ctx, AgenticPlanner.Pause pause) {
+        String id = ctx.getRequestId();
+        var state = pause.checkpoint();
+        var session = ctx.getUserSession();
+        var checkpoint = new WorkflowCheckpoint();
+        checkpoint.setRequestId(id);
+        checkpoint.setKnowledgeName(ctx.getKnowledge().getName());
+        checkpoint.setModelName(ctx.getModelName());
+        checkpoint.setAgenticState(state);
+        checkpoint.setResolvedValues(pause.resolved());
+
+        var payload = objectMapper.createObjectNode().put("status", "AWAITING_INPUT")
+                .put("requestId", id).put("question", state.question());
+        boolean registered = false;
+        try {
+            inputStore.putPending(id, session.getSessionID(), session.getUserId(), state.question(), null);
+            registered = true;
+            checkpointStore.save(checkpoint);
+        } catch (RuntimeException ex) {
+            if (registered) {
+                try {
+                    checkpointStore.delete(id);
+                } catch (RuntimeException cleanup) {
+                    logger.warn("Could not remove incomplete agent checkpoint for {}", id);
+                }
+                try {
+                    inputStore.clearPending(id);
+                } catch (RuntimeException cleanup) {
+                    logger.warn("Could not remove incomplete pending agent input for {}", id);
+                }
+            }
+            logger.warn("Could not save agent clarification for {} ({})", id, ex.getClass().getSimpleName());
+            var failure = new ChatResponse("Could not save the agent clarification. Please retry the original request.");
+            failure.setStatusCode("ERROR");
+            return failure;
+        }
+        var response = new ChatResponse(state.question());
+        response.setStatusCode("PROCESSING");
+        response.setData(objectMapper.createArrayNode().add(payload));
         return response;
     }
 
@@ -51,18 +102,25 @@ public class AgenticStep extends BaseStep {
         logger.info("Executing AgenticStep stream for: {}", ctx.getName());
         return Flux.defer(() -> {
             var sequence = new AtomicLong();
-            return agenticPlanner.streamEvents(ctx).map(event -> {
+            return agenticPlanner.streamEvents(ctx).concatMap(event -> {
                 long position = sequence.incrementAndGet();
                 if (event.result() == null) {
                     String message = event.message().strip();
-                    return streamStatus(ctx, "agentic", "Generating output:".equals(message)
-                            ? "Generating output..." : message, position);
+                    return Flux.just(streamStatus(ctx, "agentic", "Generating output:".equals(message)
+                            ? "Generating output..." : message, position));
                 }
-                saveFinalResult(ctx, event.result());
-                if ("ERROR".equals(event.result().getStatusCode())) {
-                    return streamError(ctx, "agentic", event.message(), position);
+                ChatResponse response = event.result() instanceof AgenticPlanner.Pause pause
+                        ? persistPause(ctx, pause) : event.result();
+                if ("PROCESSING".equals(response.getStatusCode())) {
+                    return Flux.just(streamStatus(ctx, "human_loop", "Awaiting your input", position),
+                            streamContent(ctx, "human_loop", response.getData().get(0).toString(), sequence.incrementAndGet()),
+                            streamComplete(ctx, "human_loop", "Paused for user input", sequence.incrementAndGet()));
                 }
-                return streamContent(ctx, "response", event.message(), position);
+                saveFinalResult(ctx, response);
+                if ("ERROR".equals(response.getStatusCode())) {
+                    return Flux.just(streamError(ctx, "agentic", response.getMessage(), position));
+                }
+                return Flux.just(streamContent(ctx, "response", response.getMessage(), position));
             });
         });
     }

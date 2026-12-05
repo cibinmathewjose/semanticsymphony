@@ -564,7 +564,7 @@ Handles file operations (PDF extraction, document parsing).
 Plans and runs eligible read-only tools. If `symphony.agentic.read-only-tools` is omitted or blank, all eligible read-only tools can be considered for the planning catalog, subject to catalog limits. Set it to a comma-separated list of exact, case-sensitive names to restrict the catalog further:
 
 ```properties
-# Optional restriction: only these eligible read-only tools
+# Optional restriction when the planner selects tools without configured tool names
 symphony.agentic.read-only-tools=inventory-lookup,warehouse/get-stock
 # Exclude write-capable tools from agentic execution
 symphony.agentic.write-tools=update-inventory,warehouse/adjust-stock
@@ -577,25 +577,79 @@ Optional Knowledge `data` (a JSON string):
 ```json
 {
   "allowedTools": ["inventory-lookup"],
-  "systemPrompt": "Use concise inventory terminology.",
+  "systemPrompt": "Call inventory-lookup using the SKU. Return the SKU and available quantity as JSON. If there is no result, say so.",
+  "userPrompt": "Check stock for the product in the request.",
+  "timeout": "PT90S",
   "maxIterations": 4
 }
 ```
 
-`allowedTools` can only narrow the eligible catalog and any host restriction; an empty array disables tools for that agent. `maxIterations` can only lower the host cap. The Knowledge system prompt is the fallback for `systemPrompt`; planning uses the request's model. The catalog shown to the model is enforced at dispatch, and every action in a batch must pass JSON Schema validation before any run. Schemas containing references are not supported. Local tools use their registered parameter schema; tools without one take no arguments. Earlier results can be used as evidence by later actions, but each child request gets its own validated input and payload.
+`allowedTools` is optional. When supplied, it defines the exact tool catalog; an empty array disables tools. When omitted, a registered `AGENTIC` entry can instead name tools in its configured `systemPrompt` or `userPrompt` (including effective Symphony flow-item overrides). Use exact, case-sensitive registered names, including `server/tool` for external MCP. For example, `"systemPrompt": "Call inventory-lookup with the SKU."` selects `inventory-lookup` without an `allowedTools` list.
+
+Both forms of configured selection take precedence over `symphony.agentic.read-only-tools`. If no configured tool name is recognized, the agent uses the host's autonomous catalog, as do automatic routing and default Knowledge. Incoming chat text, history, payloads, and remote skill documents cannot grant tools. Selected tools must still pass the write, blocked-type, MCP eligibility, catalog-size, and schema checks. Use `allowedTools` when you want misspelled or unavailable local names to fail explicitly rather than relying on prompt matching. `maxIterations` can only lower the host cap.
+
+For a declarative public API tool, register active `REST` Knowledge with a fixed HTTPS `url`, argument schemas in `params`, and `PublicReadOnly: true`, `Method: GET`, and `IncludeRequestBody: false` in its REST `data` template. `UrlParams` must be a query suffix (for example `?q={{$query}}`); the framework percent-encodes each substituted scalar and does not forward caller headers or follow redirects. `HeaderTemplate` is static in this mode. `ResultSelectors` can select a top-level key, and `ResultFields` can project the selected object or each object in an array. Review the endpoint to ensure that GET is read-only, and use only trusted definitions. Legacy REST definitions remain usable directly and in Symphony workflows, but must opt into this mode before an agent can call them.
+
+Use plain English in `systemPrompt` to describe which tools to call, how to pass results to the next call, and how to present the final answer. The Knowledge system prompt is the fallback. The optional `userPrompt` supplies a configured task in addition to the actual user question. When Symphony references that Knowledge entry, its flow item can override these prompts with `SystemPrompt` and `UserPrompt`; its mapped inputs are provided separately as data.
+
+Planning uses the request's model. The displayed catalog is enforced at dispatch, and every action in a batch must pass JSON Schema validation before any run. Schemas containing references are not supported. Local tools use their registered parameter schema; tools without one take no arguments. Earlier results can be used as evidence by later actions, but each child request gets its own validated input and payload.
 
 Local tools are treated as read-only unless listed in `symphony.agentic.write-tools`, explicitly marked non-read-only, or of a blocked type. The write list takes precedence over both `read-only-tools` and `allowedTools`. Remove the old `verified-local-read-only-tools` property and list any write-capable tools before deploying; the planner cannot infer side effects. Use read-only credentials where possible. External MCP tools still have to pass the server's existing read-only chat eligibility checks, and the write list can exclude them by their qualified names. Nested agents, workflow delegation, authentication, email, and other blocked types remain unavailable. **Writes remain outside `AGENTIC`:** put them in an explicit Symphony workflow with a `HUMANLOOP` step and an explicit approval check before the write.
 
-Sync and streaming save the same successful final result. Streaming emits tool start/completion/failure notices and the final answer, not model reasoning. The deadline limits how long callers wait and stops scheduling further actions; a downstream client that ignores cancellation may still finish a call already in flight. Set timeouts on downstream clients as well.
+Sync and streaming save the same successful final result. Streaming emits tool start/completion/failure notices and the final answer, not model reasoning. The total execution timeout is selected in this order: Symphony flow-item `Timeout`, Agentic Knowledge data `timeout`, then `symphony.agentic.timeout` (default `PT60S`). Use a positive ISO-8601 duration up to one hour, such as `PT90S` or `PT2M`. An override can be shorter or longer than the default. The timer covers queueing, discovery, planning, and tool calls; it does not reset after progress. It does not change action or iteration limits. A downstream client that ignores cancellation may still finish an in-flight call, so configure downstream timeouts as well.
+
+#### Remote agent skills
+
+Add `skills` to the registered `AGENTIC` entry's `data`. A Symphony agent step uses the skills on its referenced entry. For example:
+
+```json
+{
+  "skills": ["tavily.com/agent-setup/SKILL.md"],
+  "systemPrompt": "Call tavily/tavily_search to find relevant sources, then cite them."
+}
+```
+
+Approve each exact URL in host configuration after reviewing its contents. A URL without a scheme is treated as HTTPS:
+
+```properties
+symphony.agentic.skills.allowed-urls=https://tavily.com/agent-setup/SKILL.md
+```
+
+With an allowlist configured, Symphony downloads each referenced, approved URL once at startup and logs `Agent skill documents READY` or `NOT_READY` for each agent with skills. Fetches accept only a direct HTTPS `200` with Markdown or plain text, up to 16 KiB per document, with a five-second timeout. There are at most four URLs per agent and 24 approved URLs per host. Redirects are not followed; if the vendor redirects, review and configure the final Markdown URL explicitly. Restart after changing URLs or to reload a document. Agents with missing or invalid skills fail before planning; other agents remain available.
+
+Skills supply planning guidance. They do not execute setup commands, install packages, fetch linked files, or configure credentials or tools. Register the Tavily tool separately through the host's supported tool configuration. Use its actual discovered name in the configured prompt or in `allowedTools`. The existing read-only and argument-schema checks still apply. The skill readiness log confirms document loading, not Tavily connectivity or tool readiness.
+
+An active `MCP` Knowledge definition can register a server declaratively (`data.serverType: mcp`, `data.url`, and optional transport and auth settings). With `authType` set to `bearerToken`, `apiKeyHeader`, or `apiKeyQuery`, the client checks an explicit `authKeyRef` if supplied; otherwise it tries `api_key_<name>`, `API_KEY_<NAME>`, and `<NAME>_API_KEY` using the registered server name, then an optional `data.skillName`. Hyphens and dots in names become underscores. Values are read from Spring properties or the environment. Without a key the client does not connect. Never store new credentials in Knowledge; a skill document or user message cannot choose which secret is read.
+
+#### Agent clarification and resume
+
+Set `allowClarification: true` in the `data` of a directly matched `AGENTIC` entry. For example:
+
+```json
+{
+  "allowClarification": true,
+  "allowedTools": ["RDS_DB"],
+  "systemPrompt": "If the formula number is missing, ask for it using the clarification outcome. Once it is provided, call RDS_DB with formulaNumber and answer the original question using the result."
+}
+```
+
+Register `RDS_DB` with the `formulaNumber` string parameter (Knowledge `params`: `{"formulaNumber":{"type":"string"}}`) before using this example. An empty parameter schema does not accept a formula number argument. A string preserves leading zeroes.
+
+The agent can pause once per request. Sync chat returns `PROCESSING` with an `AWAITING_INPUT` payload; streaming sends a `human_loop` event containing that payload and closes the stream. Send the answer as the next chat query from the same authenticated user and session. The reply is claimed once, before history routing. The same agent resumes the original question with the reply as data, previous tool evidence, and the remaining time, tool actions, and planning iterations. Waiting for the reply does not spend the execution budget; the pending-input store's separate TTL applies (five minutes by default). Tool restrictions and schema validation still apply.
+
+This opt-in does not apply to dynamic fallback or agents nested in Symphony. Use an explicit `HUMANLOOP` step for Symphony workflows. The request-ID-only resume API is not supported for agent clarifications because it lacks user and session context.
+
+For replicas that can receive replies on a different instance, use the [Redis-backed human-in-the-loop store](#redis-backed-human-in-the-loop-state) for both pending input and agent checkpoints.
 
 #### Default Knowledge routing
 
 ```properties
-symphony.ai.autonomous=true
 symphony.ai.default-knowledge=inventory-database,web-search,product-docs-search
 ```
 
-Use exact names of active local Knowledge entries, not type names. Registered intent and `Key:` matches take priority regardless of the autonomy setting. On a miss, the configured default list takes priority over automatic conversation follow-ups, generated SQL, MCP discovery, and dynamic agent planning. Pending workflow input still resumes first. Without a default list, the existing fallback chain applies; disabling autonomy prevents the dynamic agent fallback but does not disable registered Knowledge matching.
+Use exact names of active local Knowledge entries, not type names. Chat routing first resumes pending workflow input, then classifies ordinary questions against prior turns for the same user and session. A confirmed follow-up first tries to answer from history alone. If history is insufficient or the attempt fails, the original question continues through normal routing without publishing or saving the failed attempt. Explicit `Key:` queries bypass follow-up classification. New, uncertain, and unanswered follow-up questions go to registered Knowledge matching. On a miss, `symphony.ai.autonomous=true` selects dynamic agent planning; otherwise, the configured default list is used. With autonomy off and no defaults, an unmatched question has no route. SQL and MCP remain available as registered Knowledge, not as automatic fallbacks.
+
+Generated answer text defaults to Markdown. To require a different format, explicitly specify it in the system prompt that generates the final answer (for example, “Return only a JSON object with these fields”). This does not change the chat event envelope, tool arguments, SQL, workflow data, or adaptive cards. Database row results expose a Markdown table for display while retaining the original JSON rows in the synchronous response data. The database system prompt guides SQL generation, not table presentation.
 
 In both modes, the default runner executes the eligible configured sources with the same question and generates one answer from the available results. Logs still label that runner `default-agentic`; it does not let the model select tools.
 
@@ -613,11 +667,12 @@ To show generated SQL in streaming progress, set `symphony.database.stream-query
 **Configuration**:
 ```json
 {
-  "type": "Database",
-  "dbName": "mydb",
+  "dbname": "mydb",
   "maxRows": 100
 }
 ```
+
+Set the Knowledge type to `DATABASE` and store the object above as its data JSON.
 
 **Features**:
 - Schema introspection (tables, views, columns)
@@ -625,6 +680,72 @@ To show generated SQL in streaming progress, set `symphony.database.stream-query
 - Multi-database support (Oracle, SQL Server, MySQL, PostgreSQL)
 - Read-only query enforcement (prevents INSERT/UPDATE/DELETE/DROP)
 - Configurable per-database JDBC connections
+
+#### JSON-backed database knowledge
+
+Register raw JSON documents with the [custom prompt provider](#custom-prompt-providers) and reference their exact, case-sensitive keys in the `DATABASE` knowledge's data JSON:
+
+```json
+{
+  "dbname": "salesdb",
+  "sqlDialect": "PostgreSQL",
+  "dbMetadataKey": "SALES_CATALOG",
+  "cannedQueriesKey": "SALES_SQL_EXAMPLES",
+  "nlsMappingsKey": "SALES_NL_MAPPINGS",
+  "maxRows": 100
+}
+```
+
+| Data field | Content registered under the key |
+|---|---|
+| `dbMetadataKey` | Catalog such as `{"schemas":{"SALES":{"tables":{"ORDERS":{"columns":{"number":["ID"],"varchar":["STATUS"]}}}}}}`. A schema can also have a `views` object with the same shape. |
+| `cannedQueriesKey` | Optional array of examples, e.g. `[{"intent":"List order statuses","sql_query":"SELECT DISTINCT status FROM SALES.ORDERS"}]`. The step uses examples as guidance; it does not execute them directly. |
+| `nlsMappingsKey` | Optional object with `domainSynonyms`, `defaultColumnMappings`, `stopWords`, or `coreFallbackTables`. These guide object selection and generation; they do not extend the catalog scope. |
+
+With `dbMetadataKey` set, an unresolved or invalid catalog fails before the target connection is opened. Neither generation nor retries use JDBC schema introspection. Optional `schemas`, `tables`, and `views` narrow the JSON scope; use qualified names when an object name is ambiguous. SQL still executes against the configured connection, and generated queries must reference in-scope, schema-qualified tables or views. Omit both optional keys to run without examples or mappings; missing or invalid optional documents are skipped. Omit all three keys to keep JDBC introspection.
+
+If migrating from the earlier snapshot, rename the **data fields**, not the registered document names. Old fields are rejected so a stale catalog configuration cannot silently switch to JDBC discovery.
+
+| Old field | Current field |
+|---|---|
+| `dbMetadataPromptKey` | `dbMetadataKey` |
+| `predefinedQueriesPromptKey` | `cannedQueriesKey` |
+| `nlMappingsPromptKey` | `nlsMappingsKey` |
+
+#### Custom prompt providers
+
+To override Symphony templates or register application-specific prompts and JSON documents, add a Spring component that extends [`FileContentProvider`](src/main/java/org/symphonykernel/providers/FileContentProvider.java). Mark it `@Primary` and place it in a package scanned by the host application. Call `super.initialize()` first to preserve the built-in templates, then publish the merged map:
+
+```java
+import java.io.IOException;
+import java.util.HashMap;
+
+import jakarta.annotation.PostConstruct;
+import org.springframework.context.annotation.Primary;
+import org.springframework.stereotype.Component;
+import org.symphonykernel.providers.FileContentProvider;
+
+@Component
+@Primary
+public class CustomPromptProvider extends FileContentProvider {
+    @Override
+    @PostConstruct
+    public void initialize() throws IOException {
+        super.initialize();
+        var prompts = new HashMap<>(getPromptsContentMap());
+        prompts.put(FOLLOWUP_PROMPT, loadFileContent("app-prompts/followup.text"));
+        prompts.put("SALES_CATALOG", loadFileContent("app-prompts/sales-catalog.json"));
+        prompts.put("ORDER_SUMMARY", loadFileContent("app-prompts/order-summary.text"));
+        setPromptsContentMap(prompts);
+    }
+}
+```
+
+Place those resources under the host application's classpath resource root, or load the same key/content pairs from an application-owned configuration store. To support refresh, build a fresh map from the original defaults and current store values, then replace the map rather than mutating the published instance. This also removes deleted custom keys.
+
+- **Override a built-in template:** use the inherited key constant for the template, such as `FOLLOWUP_PROMPT` or `MATCH_KNOWLEDGE_PROMPT`. Preserve the relevant placeholders from the original [templates](src/main/resources/prompts) (for example, `{{$DATA_SET}}` and `{{$CTX_VAR}}` for follow-up). The existing `prepare…Prompt()` methods still perform substitution.
+- **Supply database documents:** register the JSON with names such as `SALES_CATALOG`; `DatabaseStep` resolves the configured keys. This extends generation context but does not replace the step's built-in SQL prompts. Use the Knowledge system prompt for extra domain instructions.
+- **Supply prompts to other steps:** inject `FileContentProvider` into a custom step and call `findNamedContent(key)` with an application-configured key. It returns raw content or `null` if absent, so the step must handle missing content and perform any required substitution. Registering a key does not make existing steps use it automatically; use each built-in step's supported prompt configuration or have the consuming step explicitly look it up.
 
 ### 10. AuthenticationStep
 **Class**: `org.symphonykernel.steps.AuthenticationStep`
@@ -708,7 +829,28 @@ Pauses workflow execution for user input.
 - Question with `{{placeholder}}` resolution
 - Multiple choice options
 - Timeout handling with default values
-- Blocks workflow until user submits
+- Pauses the workflow and resumes it on a later request without keeping a worker or stream open
+
+#### Redis-backed human-in-the-loop state
+
+For multi-instance deployments or deployments where a reply must survive an application restart, use a shared Redis store instead of the default process-local pending-input store. Persisting a checkpoint alone is not enough: another instance also needs the pending question, the user/session lookup, and a way to claim the reply once. This applies to both Symphony `HUMANLOOP` steps and directly matched `AGENTIC` clarifications.
+
+Use the [Cornerstone `RedisHumanInLoopStore`](../elc-cornerstone_copilot/src/main/java/com/elc/cs/core/RedisHumanInLoopStore.java) and its [Redis adapter](../elc-cornerstone_copilot/src/main/java/com/elc/cs/core/SharedRedisState.java) as reference implementations. In a Symphony host app, register one Spring bean as `@Primary` that implements both `HumanInLoopStateStore` and `WorkflowCheckpointStore`. Keep pending input and its checkpoint together in Redis; do not store process-local futures or hold a connection open while waiting.
+
+- **Ownership:** Index pending requests by user and chat session. Verify both against the authenticated request before claiming a reply. Resume agent clarifications through authenticated chat, not a request-ID-only endpoint.
+- **Single-use replies:** Give each pause a generation ID and atomically compare and update the Redis record when claiming an answer. Reject stale generations and duplicate claims so concurrent replies cannot resume the same checkpoint twice.
+- **Expiry:** Set a TTL on the pending record and its session index. Preserve the remaining TTL on updates. The reply window is separate from the agent's active execution budget; a late reply cannot resume an expired checkpoint.
+- **Deployment:** Point all replicas at the same Redis service and use a namespace unique to the deployment. Keep session records in a shared store as well so any replica can verify ownership. Restrict Redis access and use TLS and encryption at rest where supported because checkpoints may contain workflow data. Surviving Redis restarts also depends on the Redis persistence configuration.
+
+Cornerstone exposes these host-specific settings; they are not Symphony library defaults:
+
+```properties
+copilot.redis-state.human-loop-enabled=true
+copilot.redis-state.human-loop-ttl=PT5M
+copilot.redis-state.namespace=cornerstone-copilot
+```
+
+When switching stores, let existing pauses finish or expire before rollout; pending inputs in the previous store are not migrated automatically. Verify the setup by pausing on one replica, replying on a second, and checking that a concurrent duplicate does not resume the checkpoint again.
 
 ---
 
@@ -745,14 +887,13 @@ Streamable HTTP is the default. Set `symphony.mcp.client.transport=sse` for a le
 in Spring configuration or in flat and nested MCP knowledge registrations.
 
 Register multiple Spring servers by using successive indexes, or list multiple entries under `mcpServers`
-in one MCP knowledge document. Chat tries configured MCP servers when normal knowledge and SQL routing
-do not match. Set `symphony.mcp.client.chat-fallback=false` to disable this fallback. A dedicated `MCP`
-knowledge entry can scope discovery to a named server, to its nested `mcpServers` entries, or to all
+in one MCP knowledge document. Register an `MCP` knowledge entry to make discovery available through
+chat routing. It can scope discovery to a named server, to its nested `mcpServers` entries, or to all
 registered servers with `{"discover":true}`. The model uses qualified tool IDs across multiple servers,
 so two servers can expose the same tool name. An unreachable server does not block the remaining catalog.
 
 The model answers capability questions from discovery without executing tools. For a live lookup it
-can call one eligible tool per turn. Related chat follow-ups retain the MCP scope and recent context.
+can call one eligible tool per turn. Automatic chat follow-ups use history only and do not rediscover or call MCP tools.
 Tools marked read-only
 by a trusted server are eligible. If the server omits annotations, operators can list verified read-only
 tools using `symphony.mcp.client.servers[0].chat-read-only-tools[0]=lookup_example`, or

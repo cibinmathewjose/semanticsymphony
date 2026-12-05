@@ -73,6 +73,10 @@ public interface HumanInLoopStateStore {
 
     /** Claims the answer for a saved checkpoint, optionally supplying it directly. */
     default String claimAnswer(WorkflowCheckpoint checkpoint, String answer) {
+        // Agent replies must come from the owner-scoped chat route and be claimed atomically.
+        if (checkpoint.getAgenticState() != null) {
+            return null;
+        }
         String id = checkpoint.getRequestId();
         if (answer != null && !answer.isBlank() && !submitInput(id, answer)) {
             return null;

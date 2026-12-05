@@ -3,6 +3,8 @@ package org.symphonykernel.steps;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.symphonykernel.agentic.AgenticCheckpoint;
+
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
@@ -16,6 +18,15 @@ public class WorkflowCheckpoint {
     private String waitingStepKey;
     private String modelName;
     private Map<String, JsonNode> resolvedValues = new HashMap<>();
+    private AgenticCheckpoint agenticState;
+
+    public AgenticCheckpoint getAgenticState() {
+        return agenticState;
+    }
+
+    public void setAgenticState(AgenticCheckpoint agenticState) {
+        this.agenticState = agenticState;
+    }
 
     public String getRequestId() {
         return requestId;

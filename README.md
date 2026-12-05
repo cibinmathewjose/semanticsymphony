@@ -201,6 +201,7 @@ To try them together, run the demo locally, then point Symphony Eval's SSE adapt
 ### Configuration
 - **Azure OpenAI**: [Configuration Examples](API_USAGE_GUIDE.md#example-1-azure-openai-configuration)
 - **Database**: [Database Configuration](API_USAGE_GUIDE.md#example-2-database-configuration)
+- **Custom prompts and database catalogs**: [Custom Prompt Providers](DEVELOPER_DOCUMENTATION.md#custom-prompt-providers) and [JSON-backed Database Knowledge](DEVELOPER_DOCUMENTATION.md#json-backed-database-knowledge)
 - **Redis Cache**: [Redis Configuration](API_USAGE_GUIDE.md#example-3-redis-configuration)
 - **Azure Search**: [Azure Search Configuration](API_USAGE_GUIDE.md#example-4-azure-search-configuration)
 

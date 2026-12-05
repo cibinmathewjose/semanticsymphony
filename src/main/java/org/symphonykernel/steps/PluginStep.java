@@ -11,6 +11,7 @@ import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.FlowItem;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IPluginLoader;
 import org.symphonykernel.core.IknowledgeBase;
@@ -78,7 +79,7 @@ public class PluginStep extends BaseStep {
 			  StringBuilder responseAccumulator = new StringBuilder();
 			try {
 				tool = pluginLoader.createObject(plugin);
-				 return azureOpenAIHelper.streamExecute(new LLMRequest(systemPrompt + params, context.getUsersQuery(), new Object[]{tool}, context.getModelName())).doOnNext(responseAccumulator::append) // Capture each chunk as it flies by
+                 return azureOpenAIHelper.streamExecute(new LLMRequest(AnswerFormat.withMarkdownDefault(systemPrompt + params), context.getUsersQuery(), new Object[]{tool}, context.getModelName())).doOnNext(responseAccumulator::append) // Capture each chunk as it flies by
 	            		 .doFinally(signalType -> {
 	                    	 saveStepData(context, responseAccumulator.toString());
 	                     }); 
@@ -118,7 +119,7 @@ public class PluginStep extends BaseStep {
          Object tool;
 		try {
 			tool = pluginLoader.createObject(plugin);
-			  String msg = azureOpenAIHelper.execute(new LLMRequest(systemPrompt + params, context.getUsersQuery(), new Object[]{tool}, context.getModelName()));
+              String msg = azureOpenAIHelper.execute(new LLMRequest(AnswerFormat.withMarkdownDefault(systemPrompt + params), context.getUsersQuery(), new Object[]{tool}, context.getModelName()));
 		         JsonNode jsonNode = objectMapper.readTree(msg);
 
 		         ArrayNode jsonArray;
