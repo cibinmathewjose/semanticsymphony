@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -56,6 +57,7 @@ import org.symphonykernel.steps.InMemoryHumanInLoopStateStore;
 import org.symphonykernel.steps.Symphony;
 import org.symphonykernel.steps.WorkflowCheckpoint;
 import org.symphonykernel.steps.WorkflowCheckpointStore;
+import org.symphonykernel.transformer.TemplateResolver;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -110,6 +112,36 @@ class AgenticPlannerTest {
                     .contains("not allowed");
         }
         verifyNoInteractions(knowledge, factory, tool);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"knowledge", "config", "flow"})
+    void expandsFormulaBaseUrlInTheSelectedSystemPrompt(String source) {
+        String template = "Use {{$env.RDS_BASE_URL}}rds/formula/{frm_id}";
+        var resolver = new TemplateResolver();
+        ReflectionTestUtils.setField(resolver, "environment",
+                new MockEnvironment().withProperty("RDS_BASE_URL", "https://example.test/"));
+        ReflectionTestUtils.setField(planner, "templateResolver", resolver);
+        var config = mapper.createObjectNode();
+        if (!"knowledge".equals(source)) {
+            config.put("systemPrompt", "config".equals(source) ? template : "Ignored config prompt");
+        }
+        var ctx = context(config.toString());
+        ctx.getKnowledge().setSystemPrompt("knowledge".equals(source) ? template : "Ignored Knowledge prompt");
+        if ("flow".equals(source)) {
+            var item = new FlowItem();
+            item.SystemPrompt = template;
+            ctx.setCurrentFlowItem(item);
+        }
+        when(ai.execute(any())).thenAnswer(call -> {
+            LLMRequest request = call.getArgument(0);
+            assertThat(request.getSystemMessage()).contains("https://example.test/rds/formula/{frm_id}")
+                    .doesNotContain("{{$env.RDS_BASE_URL}}", "Ignored config prompt", "Ignored Knowledge prompt");
+            return "{\"isComplete\":true,\"finalAnswer\":\"done\"}";
+        });
+
+        assertThat(planner.execute(ctx).getMessage()).isEqualTo("done");
+        assertThat(planner.executeStream(ctx).collectList().block(Duration.ofSeconds(3))).containsExactly("done");
     }
 
     @Test

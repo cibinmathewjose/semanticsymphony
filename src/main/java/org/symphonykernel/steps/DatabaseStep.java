@@ -6,6 +6,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -36,6 +37,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
+import org.springframework.scheduling.Trigger;
+import org.springframework.scheduling.concurrent.ConcurrentTaskScheduler;
+import org.springframework.scheduling.support.CronTrigger;
 import org.springframework.stereotype.Service;
 import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
@@ -55,6 +59,7 @@ import org.symphonykernel.steps.db.JdbcDbIntrospector;
 import org.symphonykernel.steps.db.JsonSqlCatalog;
 import org.symphonykernel.steps.db.OracleDbIntrospector;
 import org.symphonykernel.steps.db.VectorSnapshots;
+import org.symphonykernel.transformer.TemplateResolver;
 
 import jakarta.annotation.PreDestroy;
 
@@ -114,6 +119,9 @@ public class DatabaseStep extends BaseStep {
     @Value("${symphony.database.stream-query:false}")
     private boolean streamQuery;
 
+    @Value("${symphony.database.log-result-preview:false}")
+    private boolean logResultPreview;
+
     @Value("${symphony.agentic.chat-history-count:2}")
     private int chatHistoryCount;
 
@@ -122,6 +130,9 @@ public class DatabaseStep extends BaseStep {
 
     @Autowired
     private IAIClient aiClient;
+
+    @Autowired
+    private TemplateResolver templateResolver;
 
     @Autowired(required = false)
     private DataSource dataSource;
@@ -153,13 +164,24 @@ public class DatabaseStep extends BaseStep {
     public synchronized void startVectorWorker() {
         String names = environment.getProperty("symphony.database.vector.knowledge", "");
         if (names.isBlank() || vectorWorker != null) return;
+        boolean writer = environment.getProperty("symphony.database.vector.writer", Boolean.class, false);
+        Trigger writerSchedule = writer ? vectorWriterSchedule(environment) : null;
         vectorWorker = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread thread = new Thread(r, "database-vector-snapshots");
             thread.setDaemon(true);
             return thread;
         });
-        boolean writer = Boolean.parseBoolean(environment.getProperty("symphony.database.vector.writer", "false"));
-        vectorWorker.scheduleWithFixedDelay(() -> refreshVectors(names, writer), 0, writer ? 300 : 30, TimeUnit.SECONDS);
+        if (writerSchedule != null) {
+            var scheduler = new ConcurrentTaskScheduler(vectorWorker);
+            scheduler.setClock(Objects.requireNonNull(Clock.systemDefaultZone()));
+            scheduler.schedule(() -> refreshVectors(names, true), writerSchedule);
+        } else {
+            vectorWorker.scheduleWithFixedDelay(() -> refreshVectors(names, false), 0, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    static Trigger vectorWriterSchedule(Environment environment) {
+        return new CronTrigger(environment.getProperty("symphony.database.vector.writer-cron", "0 0 0 * * *"));
     }
 
     @PreDestroy
@@ -175,7 +197,7 @@ public class DatabaseStep extends BaseStep {
                 vectorSnapshots = new VectorSnapshots(dataSource,
                         environment.getProperty("symphony.database.vector.table", "CS_COPILOT.SYMPHONY_VECTOR_SNAPSHOT"),
                         objectMapper, model, environment.getRequiredProperty("symphony.database.vector.model-revision"),
-                        Duration.ofMinutes(environment.getProperty("symphony.database.vector.max-age-minutes", Long.class, 60L)));
+                    Duration.ofMinutes(environment.getProperty("symphony.database.vector.max-age-minutes", Long.class, 2_880L)));
             }
             Map<String, VectorDefinition> definitions = new LinkedHashMap<>();
             IknowledgeBase repository = vectorKnowledgeBase.getObject();
@@ -389,11 +411,11 @@ public class DatabaseStep extends BaseStep {
         Knowledge kb = ctx.getKnowledge();
         ArrayNode jsonArray = objectMapper.createArrayNode();
         ChatResponse response = new ChatResponse();
-        boolean staticSchema = false;
         long sessionStart = System.nanoTime();
         String database = null;
         String originalQuestion = null;
         String[] lastSql = new String[1];
+        boolean catalogQuerySkipped = false;
 
         try {
             JsonNode config = objectMapper.readTree(kb.getData());
@@ -405,7 +427,6 @@ public class DatabaseStep extends BaseStep {
             List<String> tables = parseStringArray(config.get("tables"));
             List<String> views = parseStringArray(config.get("views"));
 
-            staticSchema = config.has(JsonSqlCatalog.DB_METADATA_KEY);
                 long catalogStart = System.nanoTime();
                 JsonSqlCatalog catalog = loadCatalog(config);
                 logger.debug("database catalog preparation elapsedMs={}", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - catalogStart));
@@ -440,15 +461,23 @@ public class DatabaseStep extends BaseStep {
             String rewrittenQuery = rewriteQuestion(userQuery, chatHistoryText, ctx.getModelName());
             logger.info("Original query: {} | Rewritten query: {}", userQuery, rewrittenQuery);
             String userDirections = loadUserDirections(dbName, ctx);
+            String knowledgePrompt = kb.getSystemPrompt();
+            if (knowledgePrompt != null && TemplateResolver.hasPlaceholders(knowledgePrompt)) {
+                knowledgePrompt = templateResolver.resolvePlaceholders(knowledgePrompt);
+            }
 
             if (catalog != null) {
-                jsonArray.addAll(executeCatalogQuery(dbName, catalog, rewrittenQuery, maxRows,
-                        kb.getSystemPrompt(), chatHistoryText, userDirections, ctx, progress, sql -> lastSql[0] = sql));
+                JsonNode continuation = config.path("continueOnCatalogValidationFailure");
+                var result = executeCatalogQuery(dbName, catalog, rewrittenQuery, maxRows,
+                        knowledgePrompt, chatHistoryText, userDirections, ctx, progress, sql -> lastSql[0] = sql,
+                        continuation.isBoolean() && continuation.booleanValue());
+                catalogQuerySkipped = result.isEmpty();
+                result.ifPresent(jsonArray::addAll);
             } else {
                 try (Connection connection = createConnection(dbName)) {
                     connection.setReadOnly(true);
                     executeIntrospectedQuery(connection, schemas, tables, views, dbName, maxRows, rewrittenQuery,
-                            kb, chatHistoryText, userDirections, ctx, progress, jsonArray, sql -> lastSql[0] = sql);
+                            knowledgePrompt, chatHistoryText, userDirections, ctx, progress, jsonArray, sql -> lastSql[0] = sql);
                 }
             }
         } catch (SemanticUnavailableException e) {
@@ -457,10 +486,10 @@ public class DatabaseStep extends BaseStep {
             jsonArray.addObject().put("error", VectorSnapshots.UNAVAILABLE);
         } catch (Exception e) {
             logger.error("Error in DatabaseStep", e);
-            ObjectNode err = objectMapper.createObjectNode();
-            err.put("error", staticSchema && !(e instanceof JsonSqlCatalog.ConfigurationException)
-                    ? "Unable to execute a query against the configured JSON catalog." : e.getMessage());
+            String message = "Unable to complete the database query. Please try again or rephrase your question.";
+            ObjectNode err = objectMapper.createObjectNode().put("error", message);
             jsonArray.add(err);
+            response.setMessage(message);
             response.setStatusCode("ERROR");
         }
 
@@ -468,7 +497,7 @@ public class DatabaseStep extends BaseStep {
         if (originalQuestion != null && failureLearningProvider != null) {
             try {
                 var userSession = ctx.getUserSession();
-                boolean success = response.getStatusCode() == null;
+                boolean success = response.getStatusCode() == null && !catalogQuerySkipped;
                 failureLearningProvider.recordSession(database, new SessionDetail(ctx.getRequestId(),
                         userSession == null ? null : userSession.getUserId(), originalQuestion,
                         success ? lastSql[0] : null, success ? jsonArray.size() : 0,
@@ -477,7 +506,9 @@ public class DatabaseStep extends BaseStep {
                 logger.warn("NL-to-SQL session history could not be recorded");
             }
         }
-        if (response.getStatusCode() == null) {
+        if (catalogQuerySkipped) {
+            response.setMessage("The generated query did not pass catalog validation and was not executed.");
+        } else if (response.getStatusCode() == null) {
             response.setMessage(jsonArrayToMarkdownTable(jsonArray));
         }
         saveStepData(ctx, jsonArray);
@@ -501,11 +532,12 @@ public class DatabaseStep extends BaseStep {
         }
     }
 
-    private ArrayNode executeCatalogQuery(String dbName, JsonSqlCatalog catalog, String question, int maxRows,
-                                          String instructions, String history, String userDirections, ExecutionContext ctx,
-                                          Consumer<String> progress, Consumer<String> successfulSql) throws Exception {
+    private Optional<ArrayNode> executeCatalogQuery(String dbName, JsonSqlCatalog catalog, String question, int maxRows,
+                                                    String instructions, String history, String userDirections, ExecutionContext ctx,
+                                                    Consumer<String> progress, Consumer<String> successfulSql,
+                                                    boolean continueOnCatalogValidationFailure) throws Exception {
         long generationStart = System.nanoTime();
-        var friendlyNames = loadSharedFriendlyNames(dbName);
+        var friendlyNames = loadSharedFriendlyNames(dbName).map(catalog::filterFriendlyNames);
         String context = catalog.promptContext(question, false, friendlyNames);
         String contextVariables = buildContextVariables(ctx);
         progress.accept("Generating database query...");
@@ -514,6 +546,7 @@ public class DatabaseStep extends BaseStep {
         logger.debug("database catalog generation elapsedMs={}", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - generationStart));
         String retryContext = null;
         for (int attempt = 0; ; attempt++) {
+            String failureReason;
             try {
                 validateReadOnly(sql);
                 catalog.validateSql(sql);
@@ -524,7 +557,7 @@ public class DatabaseStep extends BaseStep {
                     try {
                         var result = executeGeneratedQuery(connection, sql, maxRows, dbName, ctx.getRequestId());
                         successfulSql.accept(sql);
-                        return result;
+                        return Optional.of(result);
                     } catch (SQLException sqlError) {
                         recordSharedFailure(dbName, sqlError);
                         throw sqlError;
@@ -532,29 +565,38 @@ public class DatabaseStep extends BaseStep {
                 } finally {
                     logger.debug("database catalog JDBC elapsedMs={}", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jdbcStart));
                 }
+            } catch (JsonSqlCatalog.SqlValidationException e) {
+                if (attempt >= MAX_RETRIES_PER_STEP) {
+                    if (continueOnCatalogValidationFailure) {
+                        if (logger.isWarnEnabled()) {
+                            logger.warn("Skipping database query after catalog validation retries; requestId={}", ctx.getRequestId());
+                        }
+                        return Optional.empty();
+                    }
+                    throw e;
+                }
+                failureReason = e.getMessage();
             } catch (SQLException | SecurityException e) {
                 if (attempt >= MAX_RETRIES_PER_STEP) {
                     throw e;
                 }
-                progress.accept("Revising database query...");
-                if (retryContext == null) {
-                    retryContext = catalog.promptContext(question, true, friendlyNames);
-                    if (instructions != null && !instructions.isBlank()) {
-                        retryContext += "\n\nAdditional Instructions:\n" + instructions;
-                    }
-                    if (!contextVariables.isBlank()) {
-                        retryContext += "\n\nAvailable context variables:\n" + contextVariables;
-                    }
-                }
-                sql = correctFailedQuery(question, sql, e.getMessage(), retryContext,
-                    loadSharedFailureHints(dbName), userDirections, ctx.getModelName());
+                failureReason = e.getMessage();
             }
+            progress.accept("Revising database query...");
+            if (retryContext == null) {
+                retryContext = catalog.promptContext(question, true, friendlyNames);
+                if (!contextVariables.isBlank()) {
+                    retryContext += "\n\nAvailable context variables:\n" + contextVariables;
+                }
+            }
+            sql = correctFailedQuery(question, sql, failureReason, retryContext, instructions,
+                loadSharedFailureHints(dbName), userDirections, ctx.getModelName());
         }
     }
 
     private void executeIntrospectedQuery(Connection connection, List<String> schemas, List<String> tables,
                                           List<String> views, String dbName, int maxRows, String rewrittenQuery,
-                                          Knowledge kb, String chatHistoryText, String userDirections, ExecutionContext ctx,
+                                          String knowledgePrompt, String chatHistoryText, String userDirections, ExecutionContext ctx,
                                           Consumer<String> progress, ArrayNode jsonArray, Consumer<String> successfulSql) throws SQLException {
                 DbIntrospector introspector = resolveIntrospector(connection);
 
@@ -570,7 +612,6 @@ public class DatabaseStep extends BaseStep {
                     });
                     if (!schemaDescription.isBlank()) {
                         String contextVariables = buildContextVariables(ctx);
-                        String knowledgePrompt = kb.getSystemPrompt();
                         List<String> objects = new ArrayList<>(tables);
                         objects.addAll(views);
                         String learnings = loadRelevantLearnings(dbName, objects);
@@ -578,7 +619,6 @@ public class DatabaseStep extends BaseStep {
                         String generatedSql = generateQuery(rewrittenQuery, schemaDescription,
                                 contextVariables, knowledgePrompt, chatHistoryText, learnings, userDirections, ctx.getModelName());
                         reportExecutingQuery(generatedSql, progress);
-                        logger.info("DatabaseStep executing query: {}", generatedSql);
                         try {
                             jsonArray.addAll(executeGeneratedQuery(connection, generatedSql, maxRows, dbName, ctx.getRequestId()));
                             successfulSql.accept(generatedSql);
@@ -588,10 +628,9 @@ public class DatabaseStep extends BaseStep {
                             logger.warn("Single-shot query failed: {}. Attempting LLM correction...", e.getMessage());
                             progress.accept("Revising database query...");
                             String correctedSql = correctFailedQuery(rewrittenQuery, generatedSql,
-                                    e.getMessage(), schemaDescription, loadRelevantLearnings(dbName, objects), userDirections,
-                                    ctx.getModelName());
+                                    e.getMessage(), schemaDescription, knowledgePrompt,
+                                    loadRelevantLearnings(dbName, objects), userDirections, ctx.getModelName());
                             reportExecutingQuery(correctedSql, progress);
-                            logger.info("Retrying with corrected query: {}", correctedSql);
                             try {
                                 jsonArray.addAll(executeGeneratedQuery(connection, correctedSql, maxRows, dbName, ctx.getRequestId()));
                                 successfulSql.accept(correctedSql);
@@ -610,7 +649,6 @@ public class DatabaseStep extends BaseStep {
                     List<String> allViewNames = introspector.listTableNames(connection, schemas, "VIEW");
                     logger.info("DatabaseStep discovered {} tables and {} views", allTableNames.size(), allViewNames.size());
 
-                    String knowledgePrompt = kb.getSystemPrompt();
                     ArrayNode results = executeAgenticPlan(connection, introspector, rewrittenQuery, allTableNames,
                             allViewNames, schemas, dbName, maxRows, knowledgePrompt, chatHistoryText, userDirections,
                             ctx, progress, successfulSql);
@@ -679,7 +717,7 @@ public class DatabaseStep extends BaseStep {
                         // Use dedicated correction prompt for retries
                         progress.accept("Revising database query...");
                         sql = correctFailedQuery(userQuery, lastFailedSql, lastErrorMessage,
-                                schemaDescription, tableLearnings, userDirections, modelName);
+                            schemaDescription, knowledgePrompt, tableLearnings, userDirections, modelName);
                     } else {
                         progress.accept("Generating database query...");
                         sql = generateIterativeQuery(
@@ -687,7 +725,6 @@ public class DatabaseStep extends BaseStep {
                                 chatHistoryText, tableLearnings, userDirections, modelName);
                     }
                     reportExecutingQuery(sql, progress);
-                    logger.info("Iteration {} query (attempt {}): {}", iteration + 1, retry + 1, sql);
 
                     // Step 5: Execute the query
                     stepData = executeGeneratedQuery(connection, sql, maxRows, dbName, ctx.getRequestId());
@@ -1116,10 +1153,13 @@ public class DatabaseStep extends BaseStep {
      * schema description, and past correction learnings.
      */
     private String correctFailedQuery(String userQuery, String failedSql, String errorMessage,
-                                       String schemaDescription, String learnings, String userDirections, String modelName) {
+                           String schemaDescription, String knowledgePrompt, String learnings,
+                           String userDirections, String modelName) {
         String systemPrompt = "You are an expert SQL debugger. A SQL query failed with an error. "
                 + "Analyze the error and generate a corrected query.\n\n"
                 + "Database Schema:\n" + schemaDescription + "\n\n"
+            + (knowledgePrompt != null && !knowledgePrompt.isBlank()
+                ? "Additional Instructions:\n" + knowledgePrompt + "\n\n" : "")
                 + "Rules:\n"
                 + "- Output ONLY the corrected SELECT statement, nothing else\n"
                 + "- Do not include ```sql markers or code fences\n"
@@ -1153,22 +1193,67 @@ public class DatabaseStep extends BaseStep {
     private ArrayNode executeGeneratedQuery(Connection connection, String sql, int maxRows, String database,
                                             String requestId) throws SQLException {
         long start = System.nanoTime();
+        if (logger.isInfoEnabled()) {
+            logger.info("Database query started: requestId={} database={} maxRows={} sql={}",
+                    singleLine(requestId), singleLine(database), maxRows, singleLine(sql));
+        }
         ArrayNode result;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setMaxRows(maxRows);
             try (ResultSet rows = statement.executeQuery()) {
                 result = resultSetToJson(rows);
             }
+        } catch (SQLException e) {
+            if (logger.isInfoEnabled()) {
+                logger.info("Database query failed: requestId={} database={} elapsedMs={} sqlState={} vendorCode={} error={}",
+                        singleLine(requestId), singleLine(database), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+                        e.getSQLState(), e.getErrorCode(), singleLine(e.getMessage()));
+            }
+            throw e;
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        if (logger.isInfoEnabled()) {
+            logger.info("Database query succeeded: requestId={} database={} elapsedMs={} rowsReturned={}",
+                    singleLine(requestId), singleLine(database), elapsedMs, result.size());
+            if (logResultPreview) {
+                logger.info("Database query result preview: requestId={} rows={}", singleLine(requestId), resultPreview(result));
+            }
         }
         if (failureLearningProvider != null) {
             try {
-                failureLearningProvider.recordSlowQuery(database, requestId,
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                failureLearningProvider.recordSlowQuery(database, requestId, elapsedMs);
             } catch (RuntimeException ex) {
                 logger.warn("Shared slow SQL observation could not be recorded");
             }
         }
         return result;
+    }
+
+    private static String resultPreview(ArrayNode rows) {
+        final int maxCharacters = 2_000;
+        final int maxPreviewRows = 3;
+        StringBuilder preview = new StringBuilder("[");
+        int count = 0;
+        while (count < rows.size() && count < maxPreviewRows) {
+            String row = singleLine(rows.get(count).toString());
+            if (preview.length() + row.length() + 2 > maxCharacters) {
+                break;
+            }
+            if (count > 0) {
+                preview.append(',');
+            }
+            preview.append(row);
+            count++;
+        }
+        preview.append(']');
+        if (count < rows.size()) {
+            preview.append(" (preview limited)");
+        }
+        return preview.toString();
+    }
+
+    private static String singleLine(String value) {
+        return value == null ? null : value.replace("\r", "\\r").replace("\n", "\\n");
     }
 
     private void recordSharedFailure(String database, SQLException error) {
@@ -1396,8 +1481,9 @@ public class DatabaseStep extends BaseStep {
             }
             ArrayNode data = response.getData();
             String message = response.getMessage();
-            if ("SEMANTIC_UNAVAILABLE".equals(response.getStatusCode())) {
-                sink.next(streamError(ctx, "semantic_search", VectorSnapshots.UNAVAILABLE, sequence.incrementAndGet()));
+            if ("SEMANTIC_UNAVAILABLE".equals(response.getStatusCode()) || "ERROR".equals(response.getStatusCode())) {
+                String stage = "SEMANTIC_UNAVAILABLE".equals(response.getStatusCode()) ? "semantic_search" : "database";
+                sink.next(streamError(ctx, stage, message, sequence.incrementAndGet()));
                 sink.complete();
                 return;
             } else if (message != null && !message.isBlank()) {

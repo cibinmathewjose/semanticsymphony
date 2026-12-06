@@ -2,6 +2,7 @@ package org.symphonykernel.steps.db;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -56,8 +57,10 @@ public final class JsonSqlCatalog {
 
     private final ObjectMapper mapper;
     private final Map<String, Entry> entries;
-    private final JsonNode examples;
+    private final List<Example> examples;
     private final JsonNode mappings;
+    private final List<JsonNode> defaultColumnMappings;
+    private final Set<String> fallbackTables;
     private final String dialect;
     private final boolean explicitObjects;
 
@@ -65,7 +68,9 @@ public final class JsonSqlCatalog {
         String qualified() { return schema + "." + name; }
     }
 
-    private record Example(String intent, String sql, Set<String> objects, int score) { }
+    private record Example(String intent, String sql, Set<String> objects) { }
+
+    private record RankedExample(Example example, int score) { }
 
     private record Ranked(String name, int score) { }
 
@@ -73,12 +78,18 @@ public final class JsonSqlCatalog {
         public ConfigurationException(String message) { super(message); }
     }
 
-    private JsonSqlCatalog(ObjectMapper mapper, Map<String, Entry> entries, JsonNode examples,
+    public static final class SqlValidationException extends SecurityException {
+        private SqlValidationException(String message) { super(message); }
+    }
+
+    private JsonSqlCatalog(ObjectMapper mapper, Map<String, Entry> entries, List<Example> examples,
                            JsonNode mappings, String dialect, boolean explicitObjects) {
         this.mapper = mapper;
         this.entries = entries;
         this.examples = examples;
         this.mappings = mappings;
+        this.defaultColumnMappings = loadColumnMappings();
+        this.fallbackTables = loadFallbackTables();
         this.dialect = dialect;
         this.explicitObjects = explicitObjects;
     }
@@ -137,10 +148,57 @@ public final class JsonSqlCatalog {
         if (scoped.isEmpty()) {
             throw new ConfigurationException("The configured JSON catalog scope contains no tables or views.");
         }
+        warnAboutOutOfScopeRelationships(scoped);
         String dialect = config.path("sqlDialect").asText("").strip();
         return new JsonSqlCatalog(mapper, scoped,
-                readDocument(mapper, config, EXAMPLES, lookup, false, true),
+                loadExamples(readDocument(mapper, config, EXAMPLES, lookup, false, true), scoped.keySet()),
                 readDocument(mapper, config, MAPPINGS, lookup, false, false), dialect, explicit);
+    }
+
+    private static void warnAboutOutOfScopeRelationships(Map<String, Entry> scoped) {
+        for (Entry entry : scoped.values()) {
+            List<String> rules = strings(entry.definition().path("relationships"));
+            for (int index = 0; index < rules.size(); index++) {
+                Set<String> outsideScope = relationshipObjects(rules.get(index));
+                outsideScope.removeAll(scoped.keySet());
+                if (!outsideScope.isEmpty()) {
+                    LOGGER.warn("Ignoring JSON catalog relationship #{} for {}: out-of-scope objects: {}",
+                            index + 1, entry.qualified(), outsideScope);
+                }
+            }
+        }
+    }
+
+    private static List<Example> loadExamples(JsonNode document, Set<String> allowed) {
+        List<Example> result = new ArrayList<>();
+        int index = 0;
+        for (JsonNode node : document) {
+            index++;
+            String intent = node.path("intent").asText("");
+            String sql = field(node, "sql_query", "sqlQuery").asText("");
+            if (sql.isBlank() || sql.length() > HINT_BUDGET) {
+                LOGGER.warn("Ignoring {} example #{}: SQL is empty or exceeds the SQL context limit.", EXAMPLES, index);
+                continue;
+            }
+            try {
+                Set<String> objects = sqlObjects(sql);
+                Set<String> outsideScope = new LinkedHashSet<>(objects);
+                outsideScope.removeAll(allowed);
+                if (outsideScope.isEmpty()) {
+                    result.add(new Example(intent, sql, Collections.unmodifiableSet(objects)));
+                } else {
+                    LOGGER.warn("Ignoring {} example #{}: out-of-scope objects: {}", EXAMPLES, index, outsideScope);
+                }
+            } catch (SecurityException e) {
+                if (LOGGER.isWarnEnabled()) {
+                    LOGGER.warn("Ignoring {} example #{}: {}", EXAMPLES, index, e.getMessage());
+                }
+            } catch (JSQLParserException | UnsupportedOperationException e) {
+                LOGGER.warn("Ignoring {} example #{}: SQL could not be validated against the configured JSON catalog.",
+                        EXAMPLES, index);
+            }
+        }
+        return List.copyOf(result);
     }
 
     private static JsonNode readDocument(ObjectMapper mapper, JsonNode config, String field,
@@ -248,11 +306,87 @@ public final class JsonSqlCatalog {
 
     private static String declaredColumn(Entry entry, String name) {
         String column = catalogIdentifier(name);
-        if (values(entry.definition().path("columns")).flatMap(group -> strings(group).stream())
-                .noneMatch(value -> column.equals(normalize(value.split(":", 2)[0].strip())))) {
+        if (!hasColumn(entry, column)) {
             throw new ConfigurationException("Vector options refer to an undeclared column.");
         }
         return column;
+    }
+
+    private static boolean hasColumn(Entry entry, String column) {
+        return column != null && !column.isBlank()
+                && values(entry.definition().path("columns")).flatMap(group -> strings(group).stream())
+                        .anyMatch(value -> column.equalsIgnoreCase(value.split(":", 2)[0].strip()));
+    }
+
+    private List<JsonNode> loadColumnMappings() {
+        List<JsonNode> valid = new ArrayList<>();
+        int index = 0;
+        for (JsonNode mapping : field(mappings, "defaultColumnMappings", "default_column_mappings")) {
+            index++;
+            if (validColumnTarget("defaultColumnMappings", index,
+                    mapping.path("table").asText(""), mapping.path("column").asText(""))) {
+                valid.add(mapping);
+            }
+        }
+        return List.copyOf(valid);
+    }
+
+    private Set<String> loadFallbackTables() {
+        JsonNode tables = field(mappings, "coreFallbackTables", "core_fallback_tables");
+        if (!tables.isArray()) {
+            return Set.of();
+        }
+        Set<String> valid = new LinkedHashSet<>();
+        int index = 0;
+        for (JsonNode node : tables) {
+            index++;
+            String table = node.isTextual() ? normalize(node.asText()) : "";
+            if (inScope("coreFallbackTables", index, table)) {
+                valid.add(table);
+            }
+        }
+        return Set.copyOf(valid);
+    }
+
+    /** Drops provider aliases with invalid targets; an empty result is still authoritative. */
+    public List<FriendlyName> filterFriendlyNames(List<FriendlyName> names) {
+        List<FriendlyName> valid = new ArrayList<>();
+        int index = 0;
+        for (FriendlyName name : names) {
+            index++;
+            if (name != null && validColumnTarget("shared friendly name", index, name.table(), name.column())) {
+                valid.add(name);
+            }
+        }
+        return List.copyOf(valid);
+    }
+
+    private boolean validColumnTarget(String source, int index, String table, String column) {
+        String object = normalize(table == null ? "" : table);
+        if (!inScope(source, index, object)) {
+            return false;
+        }
+        if (hasColumn(entries.get(object), column)) {
+            return true;
+        }
+        if (LOGGER.isWarnEnabled()) {
+            String name = normalize(column == null ? "" : column);
+            LOGGER.warn("Ignoring {} #{}: undeclared column {} on {}", source, index,
+                    IDENTIFIER.matcher(name).matches() ? name : "<invalid identifier>", object);
+        }
+        return false;
+    }
+
+    private boolean inScope(String source, int index, String object) {
+        if (entries.containsKey(object)) {
+            return true;
+        }
+        if (LOGGER.isWarnEnabled()) {
+            LOGGER.warn("Ignoring {} #{}: out-of-scope object: {}", source, index,
+                    QUALIFIED.matcher(object).matches() || IDENTIFIER.matcher(object).matches()
+                            ? object : "<invalid identifier>");
+        }
+        return false;
     }
 
     public record VectorColumn(String snapshotKey, String scopeRevision, String view, String rowKey,
@@ -282,33 +416,26 @@ public final class JsonSqlCatalog {
         terms.removeAll(stop);
         List<JsonNode> labels = new ArrayList<>();
         Set<String> preferred = new LinkedHashSet<>();
-        JsonNode columnMappings = friendlyNames.<JsonNode>map(mapper::valueToTree)
-            .orElseGet(() -> field(mappings, "defaultColumnMappings", "default_column_mappings"));
+        Iterable<JsonNode> columnMappings = friendlyNames.<Iterable<JsonNode>>map(
+            names -> mapper.<JsonNode>valueToTree(filterFriendlyNames(names))).orElse(defaultColumnMappings);
         String aliasQuestion = " " + aliasWords(question) + " ";
         for (JsonNode mapping : columnMappings) {
             if (friendlyNames.isPresent() && labels.size() >= 12) {
                 break;
             }
             String object = normalize(mapping.path("table").asText());
-            String column = mapping.path("column").asText();
             String friendly = mapping.path("friendly").asText();
             String alias = aliasWords(friendly);
             boolean matches = friendlyNames.isPresent()
                     ? !alias.isEmpty() && aliasQuestion.contains(" " + alias + " ")
                     : phrase(question, friendly);
-            Entry entry = entries.get(object);
-            if (entry != null && matches
-                    && values(entry.definition().path("columns")).flatMap(group -> strings(group).stream())
-                    .anyMatch(name -> name.split(":", 2)[0].equalsIgnoreCase(column))) {
+                if (matches) {
                 preferred.add(object);
                 labels.add(mapping);
             }
         }
         List<Example> relevant = relevantExamples(tokens(question), stop);
-        Set<String> fallback = new LinkedHashSet<>();
-        strings(field(mappings, "coreFallbackTables", "core_fallback_tables"))
-                .forEach(name -> fallback.add(normalize(name)));
-        List<String> ranked = entries.values().stream().map(entry -> new Ranked(entry.qualified(), score(entry, terms, fallback)))
+        List<String> ranked = entries.values().stream().map(entry -> new Ranked(entry.qualified(), score(entry, terms, fallbackTables)))
             .sorted(Comparator.comparingInt(Ranked::score).reversed()).map(Ranked::name).toList();
 
         Set<String> candidates = new LinkedHashSet<>();
@@ -372,86 +499,102 @@ public final class JsonSqlCatalog {
     }
 
     private List<Example> relevantExamples(Set<String> question, Set<String> stop) {
-        List<Example> result = new ArrayList<>();
-        for (JsonNode node : examples) {
-            String intent = node.path("intent").asText("");
-            String sql = field(node, "sql_query", "sqlQuery").asText("");
-            Set<String> matches = tokens(intent);
+        List<RankedExample> result = new ArrayList<>();
+        for (Example example : examples) {
+            Set<String> matches = tokens(example.intent());
             matches.retainAll(question);
             matches.removeAll(stop);
-            if (sql.isBlank() || sql.length() > HINT_BUDGET || matches.isEmpty()) {
-                continue;
-            }
-            try {
-                Set<String> objects = sqlObjects(sql);
-                if (entries.keySet().containsAll(objects)) {
-                    result.add(new Example(intent, sql, objects, matches.size()));
-                }
-            } catch (SecurityException ignored) {
-                // Unsupported or out-of-scope examples are never passed to the model.
+            if (!matches.isEmpty()) {
+                result.add(new RankedExample(example, matches.size()));
             }
         }
-        return result.stream().sorted(Comparator.comparingInt(Example::score).reversed()).limit(3).toList();
+        return result.stream().sorted(Comparator.comparingInt(RankedExample::score).reversed()).limit(3)
+                .map(RankedExample::example).toList();
     }
 
     /** Validates every execution attempt, independently of what the model saw in the prompt. */
     public void validateSql(String sql) {
-        if (!entries.keySet().containsAll(sqlObjects(sql))) {
-            throw new SecurityException("SQL references a table or view outside the configured JSON catalog.");
+        Set<String> outsideScope;
+        try {
+            outsideScope = sqlObjects(sql);
+            outsideScope.removeAll(entries.keySet());
+        } catch (JSQLParserException | UnsupportedOperationException e) {
+            String reason = "SQL could not be validated against the configured JSON catalog.";
+            LOGGER.warn("JSON catalog rejected generated SQL: {} ({})", reason, e.getClass().getSimpleName());
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Rejected generated SQL: {}; parser detail: {}", logText(sql), logText(e.getMessage()));
+            }
+            throw new SqlValidationException(reason);
+        } catch (SecurityException e) {
+            throw rejectedSql(sql, e.getMessage(), Set.of());
+        }
+        if (!outsideScope.isEmpty()) {
+            throw rejectedSql(sql, "SQL references a table or view outside the configured JSON catalog.", outsideScope);
         }
     }
 
-    private static Set<String> sqlObjects(String sql) {
-        try {
-            var statements = CCJSqlParserUtil.parseStatements(sql);
-            if (statements.size() != 1 || !(statements.get(0) instanceof Select)) {
-                throw new SecurityException("Only one SELECT statement may use the JSON catalog.");
-            }
-            Set<String> objects = new LinkedHashSet<>();
-            TablesNamesFinder<Void> finder = new TablesNamesFinder<>() {
-                @Override
-                public <S> Void visit(Table table, S context) {
-                    String name = table.getFullyQualifiedName();
-                    if (name.contains("@")) {
-                        throw new SecurityException("SQL database links are not supported in JSON catalog mode.");
-                    }
-                    if (table.getSchemaName() != null) {
-                        objects.add(qualifiedTable(name));
-                    }
-                    return super.visit(table, context);
-                }
-
-                @Override
-                public <S> Void visit(PlainSelect select, S context) {
-                    if (select.getForMode() != null || select.getIntoTables() != null || select.getIntoTempTable() != null) {
-                        throw new SecurityException("SQL must not lock or write rows in JSON catalog mode.");
-                    }
-                    return super.visit(select, context);
-                }
-
-                @Override
-                public <S> Void visit(WithItem<?> item, S context) {
-                    if (!(item.getParenthesedStatement() instanceof ParenthesedSelect)) {
-                        throw new SecurityException("SQL common table expressions must be read-only.");
-                    }
-                    return super.visit(item, context);
-                }
-
-                @Override
-                public <S> Void visit(TableFunction function, S context) {
-                    throw new SecurityException("SQL table functions are not supported in JSON catalog mode.");
-                }
-            };
-            for (String table : finder.getTables(statements.get(0))) {
-                objects.add(qualifiedTable(table));
-            }
-            if (objects.isEmpty()) {
-                throw new SecurityException("SQL must reference a table or view from the configured JSON catalog.");
-            }
-            return objects;
-        } catch (JSQLParserException | UnsupportedOperationException e) {
-            throw new SecurityException("SQL could not be validated against the configured JSON catalog.");
+    private static SqlValidationException rejectedSql(String sql, String reason, Set<String> outsideScope) {
+        LOGGER.warn("JSON catalog rejected generated SQL: {}; out-of-scope objects: {}", reason, outsideScope);
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Rejected generated SQL: {}", logText(sql));
         }
+        return new SqlValidationException(reason);
+    }
+
+    private static String logText(String value) {
+        return value == null ? "<null>" : value.replace("\r", "\\r").replace("\n", "\\n");
+    }
+
+    private static Set<String> sqlObjects(String sql) throws JSQLParserException {
+        if (sql == null || sql.isBlank()) {
+            throw new SecurityException("Generated SQL is empty.");
+        }
+        var statements = CCJSqlParserUtil.parseStatements(sql);
+        if (statements.size() != 1 || !(statements.get(0) instanceof Select)) {
+            throw new SecurityException("Only one SELECT statement may use the JSON catalog.");
+        }
+        Set<String> objects = new LinkedHashSet<>();
+        TablesNamesFinder<Void> finder = new TablesNamesFinder<>() {
+            @Override
+            public <S> Void visit(Table table, S context) {
+                String name = table.getFullyQualifiedName();
+                if (name.contains("@")) {
+                    throw new SecurityException("SQL database links are not supported in JSON catalog mode.");
+                }
+                if (table.getSchemaName() != null) {
+                    objects.add(qualifiedTable(name));
+                }
+                return super.visit(table, context);
+            }
+
+            @Override
+            public <S> Void visit(PlainSelect select, S context) {
+                if (select.getForMode() != null || select.getIntoTables() != null || select.getIntoTempTable() != null) {
+                    throw new SecurityException("SQL must not lock or write rows in JSON catalog mode.");
+                }
+                return super.visit(select, context);
+            }
+
+            @Override
+            public <S> Void visit(WithItem<?> item, S context) {
+                if (!(item.getParenthesedStatement() instanceof ParenthesedSelect)) {
+                    throw new SecurityException("SQL common table expressions must be read-only.");
+                }
+                return super.visit(item, context);
+            }
+
+            @Override
+            public <S> Void visit(TableFunction function, S context) {
+                throw new SecurityException("SQL table functions are not supported in JSON catalog mode.");
+            }
+        };
+        for (String table : finder.getTables(statements.get(0))) {
+            objects.add(qualifiedTable(table));
+        }
+        if (objects.isEmpty()) {
+            throw new SecurityException("SQL must reference a table or view from the configured JSON catalog.");
+        }
+        return objects;
     }
 
     private static String qualifiedTable(String table) {

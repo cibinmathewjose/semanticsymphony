@@ -24,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
@@ -48,6 +49,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import reactor.core.publisher.Flux;
 
 class DefaultKnowledgeRoutingTest {
+    private static final String INITIAL_QUESTION = "List active chemicals with peptide in the name and count active formulas for each.";
+    private static final String FOLLOWUP_QUESTION = "There are more, display all of them.";
+    private static final String STANDALONE_QUESTION = "List all active chemicals with peptide in the name and count active formulas for each.";
     private final KnowledgeGraphBuilder graph = spy(new KnowledgeGraphBuilder());
     private final IknowledgeBase repository = mock(IknowledgeBase.class);
     private final IAIClient ai = mock(IAIClient.class);
@@ -255,19 +259,35 @@ class DefaultKnowledgeRoutingTest {
     void followupMissUsesNormalRoutingInBothModes(String expectedRoute) {
         config.setAutonomous("dynamic-agentic".equals(expectedRoute));
         var request = secondTurn();
+        request.setQuery(FOLLOWUP_QUESTION);
         request.setPayload("model=selected-model");
         request.addContextInfo("material", "123");
+        request.addContextInfo("frm_id", "2559364");
+        when(sessions.getPriorChatHistory(request)).thenReturn(List.of(new UserMessage(INITIAL_QUESTION),
+            new AssistantMessage("The RDS_DB result is truncated.")));
         var current = new UserSession();
         var known = new Knowledge();
         known.setName("known");
+        known.setParams("{}");
         when(repository.GetByName("known")).thenReturn(known);
-        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
+        String context = request.getVariables().toString();
+        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", STANDALONE_QUESTION, context))
                 .thenReturn("intent prompt");
+        when(prompts.prepareMatchParamsPrompt("{}", context, STANDALONE_QUESTION)).thenReturn("validate params");
+        when(prompts.prepareParamParserPrompt("{}", STANDALONE_QUESTION)).thenReturn("extract params");
+        when(ai.evaluatePrompt("validate params")).thenReturn("YES");
+        when(ai.evaluatePrompt("extract params")).thenReturn("{}");
         when(ai.evaluatePrompt("intent prompt")).thenReturn("known".equals(expectedRoute) ? "known" : "NONE");
         when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
         when(ai.execute(classifier())).thenReturn("FOLLOWUP");
         when(ai.execute(historyAnswer())).thenReturn("{\"answer\":null}", "", "{\"answer\":\"partial\"} extra")
                 .thenThrow(new IllegalStateException("Model unavailable"));
+        when(ai.execute(rewrite())).thenAnswer(call -> {
+            LLMRequest prompt = call.getArgument(0);
+            assertThat(prompt.getTools()).isNull();
+            assertThat(prompt.getUserPrompt()).contains(INITIAL_QUESTION, FOLLOWUP_QUESTION, "The RDS_DB result is truncated.");
+            return new ObjectMapper().createObjectNode().put("question", STANDALONE_QUESTION).toString();
+        });
         doAnswer(call -> new ChatResponse("routed answer")).when(graph).getResponse(any(ExecutionContext.class));
         doAnswer(call -> Flux.just("routed content")).when(graph).streamResponse(any(ExecutionContext.class));
 
@@ -278,6 +298,10 @@ class DefaultKnowledgeRoutingTest {
         }
         verify(graph).getResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
         verify(graph, times(3)).streamResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
+        verify(prompts, never()).prepareMatchKnowledgePrompt(any(), eq(FOLLOWUP_QUESTION), any());
+        if ("known".equals(expectedRoute)) {
+            verify(prompts, times(4)).prepareParamParserPrompt("{}", STANDALONE_QUESTION);
+        }
         verify(sessions, times(4)).createUserSession(eq(request), any(String.class));
         verify(sessions, never()).updateUserSession(eq(current), any(ChatResponse.class));
         verify(sessions, never()).updateUserSession(eq(current), any(String.class), any(String.class));
@@ -285,8 +309,10 @@ class DefaultKnowledgeRoutingTest {
 
     private boolean isFallbackContext(ExecutionContext ctx, String expectedRoute) {
         return ctx != null && expectedRoute.equals(ctx.getKnowledge().getName())
-                && "selected-model".equals(ctx.getModelName()) && "question".equals(ctx.getUsersQuery())
-                && "123".equals(ctx.getVariables().path("material").asText());
+            && "selected-model".equals(ctx.getModelName()) && STANDALONE_QUESTION.equals(ctx.getUsersQuery())
+            && FOLLOWUP_QUESTION.equals(ctx.getRequest().getQuery())
+            && "123".equals(ctx.getVariables().path("material").asText())
+            && "2559364".equals(ctx.getVariables().path("frm_id").asText());
     }
 
     @Test
@@ -298,7 +324,8 @@ class DefaultKnowledgeRoutingTest {
         when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
         when(ai.execute(classifier())).thenReturn("FOLLOWUP");
         when(ai.execute(historyAnswer())).thenReturn("{\"answer\":null}");
-        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "question", request.getVariables().toString()))
+        when(ai.execute(rewrite())).thenReturn("{\"question\":\"List active materials\"}");
+        when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", "List active materials", request.getVariables().toString()))
                 .thenReturn("intent prompt");
         when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
         var factory = mock(KnowledgeExecuterFactory.class);
@@ -312,11 +339,30 @@ class DefaultKnowledgeRoutingTest {
             assertThat(pendingResponse.getStatusCode()).isEqualTo("PROCESSING");
             assertThat(pendingResponse.getRequestId()).isEqualTo("async-turn");
             verify(step, timeout(2000)).getResponse(argThat(ctx -> ctx != null
-                    && "async-turn".equals(ctx.getRequestId()) && "dynamic-agentic".equals(ctx.getKnowledge().getName())));
+                    && "async-turn".equals(ctx.getRequestId()) && "dynamic-agentic".equals(ctx.getKnowledge().getName())
+                    && "List active materials".equals(ctx.getUsersQuery()) && "question".equals(ctx.getRequest().getQuery())));
             verify(sessions).createUserSession(eq(request), any(String.class));
         } finally {
             graph.cleanup();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"question\":null}", "{\"question\":\"Key: known\"}", "{\"question\":\" \"}", "not JSON"})
+    void unresolvedFollowupAsksForClarificationWithoutRouting(String result) {
+        var request = secondTurn();
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(new UserSession());
+        when(ai.execute(classifier())).thenReturn("FOLLOWUP");
+        when(ai.execute(historyAnswer())).thenReturn("{\"answer\":null}");
+        when(ai.execute(rewrite())).thenReturn(result);
+
+        assertThat(graph.process(request).getMessage()).contains("Please restate the request");
+        assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(2))).contains("Please restate the request");
+        verifyNoInteractions(repository, prompts);
+    }
+
+    private LLMRequest rewrite() {
+        return argThat(req -> req != null && req.getSystemMessage().startsWith("Rewrite the JSON question"));
     }
 
     private LLMRequest classifier() {

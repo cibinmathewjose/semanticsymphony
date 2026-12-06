@@ -38,6 +38,7 @@ import org.symphonykernel.mcp.MCPToolDescriptor;
 import org.symphonykernel.mcp.MCPToolRegistry;
 import org.symphonykernel.steps.DatabaseStep;
 import org.symphonykernel.steps.RESTStep;
+import org.symphonykernel.transformer.TemplateResolver;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -101,6 +102,7 @@ public class AgenticPlanner {
     @Autowired private KnowledgeExecuterFactory factory;
     @Autowired private ObjectMapper mapper;
     @Autowired private AgenticSkills skills;
+    @Autowired private TemplateResolver templateResolver;
 
     @Value("${symphony.agentic.write-tools:}")
     void setWriteTools(String value) {
@@ -262,6 +264,9 @@ public class AgenticPlanner {
                     task = flowItem.getUserPrompt();
                 }
             }
+                // Interpolate only the model instructions, not the text used to select tools.
+                String modelInstructions = custom != null && TemplateResolver.hasPlaceholders(custom)
+                        ? templateResolver.resolvePlaceholders(custom) : custom;
                 var reply = ctx.getAgenticReply();
                 boolean canClarify = reply == null && flowItem == null && kb != null
                     && QueryType.AGENTIC.equals(kb.getType()) && config.path("allowClarification").isBoolean()
@@ -274,7 +279,7 @@ public class AgenticPlanner {
                     + "{\"awaitingInput\":{\"question\":\"your question\"}}. Do not mix it with actions or an answer."
                     : "\nA clarification pause is not available.";
                     String system = RULES + "\n" + AnswerFormat.markdownAnswerField("finalAnswer")
-                        + clarificationRule + "\nSupplemental agent instructions:\n" + clip(custom, 8000)
+                        + clarificationRule + "\nSupplemental agent instructions:\n" + clip(modelInstructions, 8000)
                         + skillGuidance(config);
                 boolean configured = kb != null && QueryType.AGENTIC.equals(kb.getType()) && kb.getName() != null
                     && !"dynamic-agentic".equals(kb.getName());

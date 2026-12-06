@@ -28,7 +28,13 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
@@ -38,6 +44,7 @@ import org.symphonykernel.core.ISqlFailureLearningProvider;
 import org.symphonykernel.core.ISqlFailureLearningProvider.FriendlyName;
 import org.symphonykernel.providers.FileContentProvider;
 import org.symphonykernel.steps.db.JsonSqlCatalog;
+import org.symphonykernel.transformer.TemplateResolver;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -71,6 +78,45 @@ class DatabaseJsonCatalogTest {
     }
 
     @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void logsSqlAndJdbcOutcomeForEachAttempt(CapturedOutput output) throws SQLException {
+        String corrected = SELECT + " ORDER BY id";
+        when(connection.prepareStatement(SELECT)).thenThrow(new SQLException("test JDBC error", "42000", 904));
+        stubResult(corrected);
+        when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, corrected);
+
+        assertThat(step.getResponse(request("{\"dbMetadataKey\":\"CATALOG\"}")).getStatusCode()).isNull();
+        assertThat(output.getAll()).contains("sql=" + SELECT, "sql=" + corrected,
+                "sqlState=42000 vendorCode=904 error=test JDBC error", "rowsReturned=1")
+                .doesNotContain("Database query result preview");
+
+        ReflectionTestUtils.setField(step, "logResultPreview", true);
+        stubResult(corrected);
+        assertThat(step.getResponse(request("{\"dbMetadataKey\":\"CATALOG\"}")).getStatusCode()).isNull();
+        assertThat(output.getAll()).contains("Database query result preview:", "rows=[{\"ID\":\"42\"}]");
+    }
+
+    @Test
+        void expandsFormulaBaseUrlInSqlGenerationAndCorrection() throws SQLException {
+        var resolver = new TemplateResolver();
+        ReflectionTestUtils.setField(resolver, "environment",
+            new MockEnvironment().withProperty("RDS_BASE_URL", "https://example.test/"));
+        ReflectionTestUtils.setField(step, "templateResolver", resolver);
+        var ctx = request("{\"dbMetadataKey\":\"CATALOG\"}");
+        ctx.getKnowledge().setSystemPrompt("Use {{$env.RDS_BASE_URL}}rds/formula/{frm_id}");
+        String corrected = SELECT + " ORDER BY id";
+        when(connection.prepareStatement(SELECT)).thenThrow(new SQLException("test JDBC error"));
+        stubResult(corrected);
+        when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, corrected);
+
+        assertThat(step.getResponse(ctx).getData().get(0).path("ID").asText()).isEqualTo("42");
+        var prompts = ArgumentCaptor.forClass(LLMRequest.class);
+        verify(ai, times(2)).execute(prompts.capture());
+        assertThat(prompts.getAllValues()).allSatisfy(prompt -> assertThat(prompt.getSystemMessage())
+            .contains("https://example.test/rds/formula/{frm_id}").doesNotContain("{{$env.RDS_BASE_URL}}"));
+        }
+
+        @Test
     void executesWithOnlyCatalogAndNeverChecksDatabaseMetadata() throws SQLException {
         when(connection.getMetaData()).thenThrow(new AssertionError("Unexpected database introspection"));
         stubResult(SELECT);
@@ -112,6 +158,26 @@ class DatabaseJsonCatalogTest {
         verify(connection, never()).prepareStatement(outOfScope);
         verify(connection).prepareStatement(corrected);
         verify(connection, never()).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"false", "true", "\"true\""})
+    void onlyBooleanTrueContinuesAfterCatalogValidationRetries(String flag) {
+        when(ai.execute(any(LLMRequest.class))).thenReturn("SELECT id FROM SALES.SECRET_LIST");
+
+        var response = step.getResponse(request("""
+                {"dbMetadataKey":"CATALOG","tables":["ORDERS"],"continueOnCatalogValidationFailure":%s}
+                """.formatted(flag)));
+
+        if ("true".equals(flag)) {
+            assertThat(response.getStatusCode()).isNull();
+            assertThat(response.getData()).isEmpty();
+            assertThat(response.getMessage()).contains("was not executed").doesNotContain("SECRET_LIST");
+        } else {
+            assertThat(response.getStatusCode()).isEqualTo("ERROR");
+        }
+        verify(ai, times(3)).execute(any(LLMRequest.class));
+        verifyNoInteractions(dataSource);
     }
 
     @Test
@@ -275,8 +341,64 @@ class DatabaseJsonCatalogTest {
         verify(metadata).getTables(null, "SALES", "%", new String[]{"VIEW"});
     }
 
-    @Test
-    void filtersExamplesAndMappingsAndValidatesPhysicalSources() throws Exception {
+        @Test
+        @ExtendWith(OutputCaptureExtension.class)
+        void warnsAtLoadTimeAndExcludesInvalidCatalogReferences(CapturedOutput output) throws Exception {
+        var documents = Map.of("CATALOG", CATALOG, "EXAMPLES", """
+            [{"intent":"orders status","sqlQuery":"SELECT status FROM SALES.ORDERS"},
+             {"intent":"orders status","sql_query":"SELECT id FROM SALES.SECRET_LIST"},
+             {"intent":"unrelated inventory","sql_query":"SELECT id FROM OTHER.INVENTORY"},
+             {"intent":"unqualified orders","sql_query":"SELECT id FROM ORDERS"}]
+            """);
+        var catalog = JsonSqlCatalog.load(mapper, mapper.readTree("""
+            {"dbMetadataKey":"CATALOG","cannedQueriesKey":"EXAMPLES"}
+            """), List.of("SALES"), List.of("ORDERS"), List.of(), documents::get);
+
+        assertThat(output.getAll()).contains(
+            "Ignoring JSON catalog relationship #1 for SALES.ORDERS: out-of-scope objects: [SALES.SECRET_LIST]",
+            "Ignoring cannedQueriesKey example #2: out-of-scope objects: [SALES.SECRET_LIST]",
+            "Ignoring cannedQueriesKey example #3: out-of-scope objects: [OTHER.INVENTORY]",
+            "Ignoring cannedQueriesKey example #4: Use schema-qualified names");
+        for (boolean retry : List.of(false, true)) {
+            assertThat(catalog.promptContext("orders status inventory", retry))
+                .contains("SELECT status FROM SALES.ORDERS")
+                .doesNotContain("SALES.SECRET_LIST", "OTHER.INVENTORY", "SELECT id FROM ORDERS");
+        }
+        }
+
+        @Test
+            @ExtendWith(OutputCaptureExtension.class)
+            void validatesMappingAndFriendlyNameTargets(CapturedOutput output) throws Exception {
+            var documents = Map.of("CATALOG", CATALOG, "MAP", """
+                {"default_column_mappings":[
+                 {"friendly":"order status","table":"sales.orders","column":"status"},
+                 {"friendly":"order secret","table":"SALES.SECRET_LIST","column":"ID"},
+                 {"friendly":"unused mapping","table":"SALES.ORDERS","column":"MISSING_COLUMN"}],
+                 "core_fallback_tables":["SALES.ORDERS","OTHER.INVENTORY"]}
+                """);
+            var catalog = JsonSqlCatalog.load(mapper, mapper.readTree("""
+                {"dbMetadataKey":"CATALOG","nlsMappingsKey":"MAP"}
+                """), List.of("SALES"), List.of("ORDERS"), List.of(), documents::get);
+            assertThat(output.getAll()).contains(
+                "Ignoring defaultColumnMappings #2: out-of-scope object: SALES.SECRET_LIST",
+                "Ignoring defaultColumnMappings #3: undeclared column MISSING_COLUMN on SALES.ORDERS",
+                "Ignoring coreFallbackTables #2: out-of-scope object: OTHER.INVENTORY");
+            assertThat(catalog.promptContext("order status order secret", false))
+                .contains("Relevant business column mapping", "order status")
+                .doesNotContain("order secret", "SALES.SECRET_LIST");
+
+            var invalidNames = List.of(new FriendlyName("unused provider alias", "OTHER.INVENTORY", "ID"),
+                new FriendlyName("order status", "SALES.ORDERS", "NOT_DECLARED"));
+            assertThat(catalog.promptContext("order status", true, Optional.of(invalidNames)))
+                .doesNotContain("Relevant business column mapping");
+            assertThat(output.getAll()).contains(
+                "Ignoring shared friendly name #1: out-of-scope object: OTHER.INVENTORY",
+                "Ignoring shared friendly name #2: undeclared column NOT_DECLARED on SALES.ORDERS")
+                .doesNotContain("unused provider alias", "unused mapping");
+            }
+
+            @Test
+        void filtersExamplesAndMappingsAndValidatesPhysicalSources() throws Exception {
         var documents = Map.of("CATALOG", CATALOG, "MAP", """
                 {"domainSynonyms":{"purchase":["orders"]},"defaultColumnMappings":[
                 {"friendly":"purchase status","table":"SALES.ORDERS","column":"STATUS"}],
