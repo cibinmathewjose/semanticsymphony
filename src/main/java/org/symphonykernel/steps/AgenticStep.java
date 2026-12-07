@@ -18,7 +18,7 @@ import reactor.core.publisher.Flux;
  * a predefined flow, the LLM decides which tools to call and in what order.
  * <p>
  * Register a Knowledge entry with QueryType.AGENTIC to use this step.
- * Only eligible read-only tools can be invoked, subject to host and agent restrictions.
+ * Tools are read-only by default; explicitly configured external writes require user approval.
  * </p>
  */
 @Service
@@ -61,9 +61,11 @@ public class AgenticStep extends BaseStep {
                 .put("requestId", id).put("question", state.question());
         boolean registered = false;
         try {
-            inputStore.putPending(id, session.getSessionID(), session.getUserId(), state.question(), null);
+            inputStore.putAgenticPending(checkpoint, session.getSessionID(), session.getUserId());
             registered = true;
             checkpointStore.save(checkpoint);
+                logger.info("Agentic event=checkpoint_saved requestId={} kind={} pausesUsed={}",
+                    id, state.approval() == null ? "clarification" : "approval", state.pausesConsumed());
         } catch (RuntimeException ex) {
             if (registered) {
                 try {
@@ -77,14 +79,17 @@ public class AgenticStep extends BaseStep {
                     logger.warn("Could not remove incomplete pending agent input for {}", id);
                 }
             }
-            logger.warn("Could not save agent clarification for {} ({})", id, ex.getClass().getSimpleName());
+                logger.warn("Agentic event=checkpoint_save_failed requestId={} pendingRegistered={} exceptionType={}",
+                    id, registered, ex.getClass().getSimpleName());
             var failure = new ChatResponse("Could not save the agent clarification. Please retry the original request.");
             failure.setStatusCode("ERROR");
             return failure;
         }
-        var response = new ChatResponse(state.question());
+        var response = new ChatResponse();
         response.setStatusCode("PROCESSING");
         response.setData(objectMapper.createArrayNode().add(payload));
+        response.setMessage(state.question());
+        response.setMessageType("Text");
         return response;
     }
 

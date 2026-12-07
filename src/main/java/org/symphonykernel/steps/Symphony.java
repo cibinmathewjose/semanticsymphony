@@ -24,7 +24,6 @@ import org.symphonykernel.ai.KnowledgeExecuterFactory;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IPluginLoader;
 import org.symphonykernel.core.IStep;
-import org.symphonykernel.core.IknowledgeBase;
 import org.symphonykernel.transformer.JsonTransformer;
 import org.symphonykernel.transformer.PlatformHelper;
 import org.symphonykernel.transformer.TemplateResolver;
@@ -47,10 +46,7 @@ import reactor.core.scheduler.Schedulers;
 public class Symphony extends BaseStep {
 
     private static final Logger logger = LoggerFactory.getLogger(Symphony.class);
-    @Autowired
-    IknowledgeBase knowledgeBase;
 
-    
     @Autowired
     IPluginLoader pluginLoader;
     
@@ -169,7 +165,7 @@ public class Symphony extends BaseStep {
         }
         for (FlowItem item : flow.Flow) {
             if (flow.Result.equalsIgnoreCase(item.getKey())) {
-                Knowledge knowledge = knowledgeBase.GetByName(item.getName());
+                Knowledge knowledge = findFlowKnowledge(item.getName());
                 if (knowledge != null && (knowledge.getType() == org.symphonykernel.QueryType.MCP
                     || knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP
                     || knowledge.getType() == org.symphonykernel.QueryType.AGENTIC)) {
@@ -213,7 +209,7 @@ public class Symphony extends BaseStep {
     }
 
     private boolean isHumanInputItem(FlowItem item) {
-        Knowledge knowledge = knowledgeBase.GetByName(item.getName());
+        Knowledge knowledge = findFlowKnowledge(item.getName());
         return knowledge != null && knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP;
     }
 
@@ -222,7 +218,7 @@ public class Symphony extends BaseStep {
 
         return Flux.defer(() -> {
             // 1. Start with the status message
-            return Flux.just(streamStatus(ctx, "flow_item", knowledgeBase.getKnowledgeDescriptions(itemName) +"("+itemName +")", sequence.incrementAndGet()))
+            return Flux.just(streamStatus(ctx, "flow_item", knowledgeBase.getKnowledgeDescriptions(itemName) != null ? knowledgeBase.getKnowledgeDescriptions(itemName) : itemName, sequence.incrementAndGet()))
                 .concatWith(
                     // 2. Perform work and directly emit COMPLETED as the Mono's value
                     Mono.fromCallable(() -> {
@@ -259,9 +255,9 @@ public class Symphony extends BaseStep {
             return null;
         }
         
-        Knowledge kb = knowledgeBase.GetByName(item.getName());
+        Knowledge kb = findFlowKnowledge(item.getName());
         if (kb == null) {
-            return null;
+            throw new IllegalStateException("Configured flow step is unavailable: " + item.getName());
         }
         logger.info("Executing Symphony: {} with Payload: {}", item.getName(), item.getPayload());
         
@@ -508,7 +504,7 @@ public class Symphony extends BaseStep {
                 }
             }
             if (resultItem != null) {
-                Knowledge kb = knowledgeBase.GetByName(resultItem.getName());
+                Knowledge kb = findFlowKnowledge(resultItem.getName());
                 if (kb != null) {
                     JsonNode resolverPayload = resolvePayload(resultItem, resolvedValues);
                     if (resolverPayload != null) {

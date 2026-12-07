@@ -25,6 +25,11 @@ public interface HumanInLoopStateStore {
         putPending(requestId, sessionId, question, future);
     }
 
+    /** Registers an agent pause; the input or checkpoint store must bind it to a unique generation. */
+    default void putAgenticPending(WorkflowCheckpoint checkpoint, String sessionId, String user) {
+        putPending(checkpoint.getRequestId(), sessionId, user, checkpoint.getAgenticState().question(), null);
+    }
+
     /**
      * Submits input for a pending request.
      *

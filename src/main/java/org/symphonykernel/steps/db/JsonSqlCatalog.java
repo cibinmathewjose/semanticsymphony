@@ -11,7 +11,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -20,8 +19,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.symphonykernel.core.ISqlFailureLearningProvider.FriendlyName;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -39,14 +36,13 @@ import net.sf.jsqlparser.util.TablesNamesFinder;
 /** A request-scoped catalog that deliberately has no JDBC dependency. */
 public final class JsonSqlCatalog {
     private static final Logger LOGGER = LoggerFactory.getLogger(JsonSqlCatalog.class);
-        public static final String DB_METADATA_KEY = "dbMetadataKey";
-        private static final String CATALOG = DB_METADATA_KEY;
-        private static final String EXAMPLES = "cannedQueriesKey";
-        private static final String MAPPINGS = "nlsMappingsKey";
-        private static final Map<String, String> RETIRED_KEYS = Map.of(
-            "dbMetadataPromptKey", CATALOG,
-            "predefinedQueriesPromptKey", EXAMPLES,
-            "nlMappingsPromptKey", MAPPINGS);
+    public static final String DB_METADATA = "dbMetadata";
+    private static final String EXAMPLES = "cannedQueries";
+    private static final String MAPPINGS = "nlsMappings";
+    private static final Map<String, String> RETIRED_KEYS = Map.of(
+            "dbMetadataKey", DB_METADATA, "dbMetadataPromptKey", DB_METADATA,
+            "cannedQueriesKey", EXAMPLES, "predefinedQueriesPromptKey", EXAMPLES,
+            "nlsMappingsKey", MAPPINGS, "nlMappingsPromptKey", MAPPINGS);
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Z_][A-Z0-9_$#]*");
     private static final Pattern QUALIFIED = Pattern.compile("[A-Z_][A-Z0-9_$#]*\\.[A-Z_][A-Z0-9_$#]*");
     private static final Pattern RELATION = Pattern.compile("([A-Z_][A-Z0-9_$#]*\\.[A-Z_][A-Z0-9_$#]*)\\.");
@@ -96,15 +92,15 @@ public final class JsonSqlCatalog {
 
     /** Returns null only when no static catalog is configured. */
     public static JsonSqlCatalog load(ObjectMapper mapper, JsonNode config, List<String> schemas,
-                                      List<String> tables, List<String> views, Function<String, String> lookup) {
+                                      List<String> tables, List<String> views) {
         RETIRED_KEYS.forEach((oldKey, newKey) -> {
             if (config.has(oldKey)) {
                 throw new ConfigurationException("Replace " + oldKey + " with " + newKey + " in the database knowledge configuration.");
             }
         });
-        if (!config.has(CATALOG)) {
+        if (!config.has(DB_METADATA)) {
             if (config.has(EXAMPLES) || config.has(MAPPINGS)) {
-                throw new ConfigurationException("Example and mapping keys require " + CATALOG + ".");
+                throw new ConfigurationException("Examples and mappings require " + DB_METADATA + ".");
             }
             return null;
         }
@@ -114,9 +110,9 @@ public final class JsonSqlCatalog {
                 throw new ConfigurationException(field + " must be an array of nonblank names in JSON catalog mode.");
             }
         }
-        JsonNode catalog = readDocument(mapper, config, CATALOG, lookup, true, false).path("schemas");
+        JsonNode catalog = document(config, DB_METADATA, true, false).path("schemas");
         if (!catalog.isObject() || catalog.isEmpty()) {
-            throw new ConfigurationException(CATALOG + " must contain a nonempty schemas object.");
+            throw new ConfigurationException(DB_METADATA + " must contain a nonempty schemas object.");
         }
         Map<String, Entry> allowed = new LinkedHashMap<>();
         Set<String> requestedSchemas = new LinkedHashSet<>();
@@ -128,7 +124,7 @@ public final class JsonSqlCatalog {
                 foundSchemas.add(schema);
                 JsonNode definition = field.getValue();
                 if (!definition.isObject()) {
-                    throw new ConfigurationException(CATALOG + " contains an invalid schema definition.");
+                    throw new ConfigurationException(DB_METADATA + " contains an invalid schema definition.");
                 }
                 addEntries(allowed, schema, definition.get("tables"), false, !definition.has("views"));
                 addEntries(allowed, schema, definition.get("views"), true, false);
@@ -151,8 +147,8 @@ public final class JsonSqlCatalog {
         warnAboutOutOfScopeRelationships(scoped);
         String dialect = config.path("sqlDialect").asText("").strip();
         return new JsonSqlCatalog(mapper, scoped,
-                loadExamples(readDocument(mapper, config, EXAMPLES, lookup, false, true), scoped.keySet()),
-                readDocument(mapper, config, MAPPINGS, lookup, false, false), dialect, explicit);
+                loadExamples(document(config, EXAMPLES, false, true), scoped.keySet()),
+                document(config, MAPPINGS, false, false), dialect, explicit);
     }
 
     private static void warnAboutOutOfScopeRelationships(Map<String, Entry> scoped) {
@@ -201,31 +197,17 @@ public final class JsonSqlCatalog {
         return List.copyOf(result);
     }
 
-    private static JsonNode readDocument(ObjectMapper mapper, JsonNode config, String field,
-                                         Function<String, String> lookup, boolean required, boolean array) {
-        if (!config.has(field)) {
-            return mapper.missingNode();
+    private static JsonNode document(JsonNode config, String field, boolean required, boolean array) {
+        JsonNode value = config.path(field);
+        if (value.isMissingNode() || (array ? value.isArray() : value.isObject())) {
+            return value;
         }
-        JsonNode key = config.get(field);
-        String content = key.isTextual() && !key.asText().isBlank() ? lookup.apply(key.asText().strip()) : null;
-        String reason = "must reference a nonempty named prompt";
-        if (content != null && !content.isBlank()) {
-            try {
-                JsonNode doc = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                        .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(content);
-                if (array ? doc.isArray() : doc.isObject()) {
-                    return doc;
-                }
-                reason = array ? "must contain a JSON array" : "must contain a JSON object";
-            } catch (JsonProcessingException e) {
-                reason = "contains invalid JSON";
-            }
-        }
+        String reason = array ? "must be an array" : "must be an object";
         if (required) {
             throw new ConfigurationException(field + " " + reason + ".");
         }
         LOGGER.warn("Ignoring optional {}: {}", field, reason);
-        return mapper.missingNode();
+        return com.fasterxml.jackson.databind.node.MissingNode.getInstance();
     }
 
     private static void addEntries(Map<String, Entry> entries, String schema, JsonNode bucket,
@@ -234,7 +216,7 @@ public final class JsonSqlCatalog {
             return;
         }
         if (!bucket.isObject()) {
-            throw new ConfigurationException(CATALOG + " tables and views must be JSON objects.");
+            throw new ConfigurationException(DB_METADATA + " tables and views must be JSON objects.");
         }
         bucket.fields().forEachRemaining(field -> {
             String name = catalogIdentifier(field.getKey());
@@ -243,12 +225,12 @@ public final class JsonSqlCatalog {
             if (!columns.isObject() || columns.isEmpty()
                     || !values(columns).allMatch(group -> group.isArray() && strings(group).size() == group.size())
                     || !values(columns).anyMatch(group -> !group.isEmpty())) {
-                throw new ConfigurationException(CATALOG + " contains an invalid columns definition for " + schema + "." + name + ".");
+                throw new ConfigurationException(DB_METADATA + " contains an invalid columns definition for " + schema + "." + name + ".");
             }
             String type = object.path("type").asText("");
             Entry entry = new Entry(schema, name, view || type.equalsIgnoreCase("VIEW"), untyped && type.isBlank(), object);
             if (entries.putIfAbsent(entry.qualified(), entry) != null) {
-                throw new ConfigurationException(CATALOG + " contains duplicate table or view names.");
+                throw new ConfigurationException(DB_METADATA + " contains duplicate table or view names.");
             }
         });
     }
@@ -660,7 +642,7 @@ public final class JsonSqlCatalog {
     private static String catalogIdentifier(String text) {
         String value = normalize(text);
         if (!IDENTIFIER.matcher(value).matches()) {
-            throw new ConfigurationException(CATALOG + " contains an unsupported schema or object identifier.");
+            throw new ConfigurationException(DB_METADATA + " contains an unsupported schema or object identifier.");
         }
         return value;
     }

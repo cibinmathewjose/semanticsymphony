@@ -83,7 +83,7 @@ public abstract class BaseStep  implements IStep {
 	}
     @Override
     public Flux<String> streamQueryByName(ExecutionContext context) {
-        Knowledge kb = knowledgeBase.GetByName(context.getName());
+        Knowledge kb = findNamedKnowledge(context);
         if (kb != null) {
             prepareNamedStep(context, kb);
            return getResponseStream(context);
@@ -93,7 +93,7 @@ public abstract class BaseStep  implements IStep {
     @Override
     public JsonNode executeQueryByName(ExecutionContext context) {
         final ArrayNode[] array = new ArrayNode[1];
-        Knowledge kb = knowledgeBase.GetByName(context.getName());
+        Knowledge kb = findNamedKnowledge(context);
         if (kb != null) {
             prepareNamedStep(context, kb);
             ChatResponse a = getResponse(context);
@@ -106,6 +106,18 @@ public abstract class BaseStep  implements IStep {
             }
         }
         return array[0];
+    }
+
+    protected Knowledge findFlowKnowledge(String name) {
+        Knowledge active = knowledgeBase.GetByName(name);
+        return active != null ? active : knowledgeBase.getStepOnlyByName(name);
+    }
+
+    protected Knowledge findNamedKnowledge(ExecutionContext context) {
+        String name = context.getName();
+        var item = context.getCurrentFlowItem();
+        return name != null && item != null && name.equals(item.getName())
+                ? findFlowKnowledge(name) : knowledgeBase.GetByName(name);
     }
 
     private void prepareNamedStep(ExecutionContext context, Knowledge kb) {

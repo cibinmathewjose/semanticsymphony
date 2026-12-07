@@ -571,6 +571,7 @@ symphony.agentic.write-tools=update-inventory,warehouse/adjust-stock
 symphony.agentic.max-iterations=10
 symphony.agentic.max-actions=12
 symphony.agentic.timeout=PT60S
+symphony.agentic.max-prompt-chars=64000
 ```
 
 Optional Knowledge `data` (a JSON string):
@@ -584,9 +585,26 @@ Optional Knowledge `data` (a JSON string):
 }
 ```
 
-`allowedTools` is optional. When supplied, it defines the exact tool catalog; an empty array disables tools. When omitted, a registered `AGENTIC` entry can instead name tools in its configured `systemPrompt` or `userPrompt` (including effective Symphony flow-item overrides). Use exact, case-sensitive registered names, including `server/tool` for external MCP. For example, `"systemPrompt": "Call inventory-lookup with the SKU."` selects `inventory-lookup` without an `allowedTools` list.
+`allowedTools` is optional and case-sensitive; an empty array disables tools. Use exact names (`server/tool` for external MCP), `prefix*` for names starting with a prefix, `server/*` for eligible tools on one MCP server, or `*` for all eligible tools. For example, `"allowedTools": ["RDS_DB", "your-registered-server/*"]` keeps the database tool and discovers tools only on that MCP server. Exact entries take priority under catalog limits and still fail if unavailable. Wildcard matches are ranked and limited by the catalog; a wildcard that contributes no tool logs a warning without blocking other entries. Wildcards do not bypass read-only, write-block, or schema checks and are supported only in Knowledge `data.allowedTools`, not the host property or prompt text. When the list is omitted, a registered `AGENTIC` entry can still name exact tools in its configured prompts, including Symphony flow-item overrides.
 
-Both forms of configured selection take precedence over `symphony.agentic.read-only-tools`. If no configured tool name is recognized, the agent uses the host's autonomous catalog, as do automatic routing and default Knowledge. Incoming chat text, history, payloads, and remote skill documents cannot grant tools. Selected tools must still pass the write, blocked-type, MCP eligibility, catalog-size, and schema checks. Use `allowedTools` when you want misspelled or unavailable local names to fail explicitly rather than relying on prompt matching. `maxIterations` can only lower the host cap.
+For `DATABASE` tools, tell the agent to send a standalone `lookupQuestion` naming the specific rows and fields to retrieve. For example, request product name and market in one lookup and raw-material trade names and proportions in another. Scoped calls use that question directly for SQL generation rather than rewriting the overall chat request. Within a planning segment, an identical successful lookup (same tool and arguments) is not executed again. Calls without `lookupQuestion` retain the original question behavior.
+
+The iterative planner includes complete tool results instead of clipping each result. Set `symphony.agentic.max-prompt-chars` in the host's Spring configuration to change the default and ceiling (64,000; accepted range: 1–1,000,000). Set `"maxPromptChars": 48000` in an AGENTIC Knowledge entry's `DATA`, or `"MaxPromptChars": 32000` on an individual Symphony flow item. The flow item takes precedence over Knowledge; both overrides must be positive integers no greater than the host ceiling. The limit applies to the assembled planner user prompt, not the system instructions, model output, or the model's token context window. If required tool evidence cannot fit, the planner stops rather than passing a partial result to the model. Database row limits and the size limit on clarification-only checkpoints still apply independently.
+
+In Cornerstone, only `A` (active) entries participate in Knowledge matching and ordinary tool discovery. `S` (step-only) entries require an exact name in a Symphony flow item or in the agent's `allowedTools`; wildcards, prompt mentions, and host defaults do not grant access. Other statuses, including `D` and null, are unavailable at runtime. This also blocks calls through a cached MCP connection when its Cornerstone registration is no longer active. MCP workflow tool specifications published at startup may still appear in the protocol's tool list until restart, but invocation checks the current status.
+
+Use `mcpRegistrations` to discover external tools from active `MCP` Knowledge registrations. To combine database and MCP tools, list each callable tool in `allowedTools`:
+
+```json
+{
+  "allowedTools": ["RDS_DB", "mcp-demo/lookup"],
+  "mcpRegistrations": ["MCP_DEMO"]
+}
+```
+
+Each registration entry is an exact, case-sensitive Knowledge name, not a runtime server name or URL. When `allowedTools` is present, registrations can help discover tools but cannot add unlisted tools. If `mcpRegistrations` is present without `allowedTools`, only eligible tools from the selected registrations are considered; the planner does not fall back to prompt inference or the autonomous catalog. Missing registrations, unavailable servers, and servers with no eligible tools log warnings without blocking other selections. This property does not grant write access: approval-required tools still need exact names in both Knowledge arrays and both host lists.
+
+Configured selection takes precedence over `symphony.agentic.read-only-tools`. Without explicit selection or recognized prompt names, the agent uses the host's autonomous catalog. A recognized `MCP` Knowledge registration name in `allowedTools` or in a configured prompt is skipped with a warning; it is not callable and does not select its server's tools. Incoming chat text, history, payloads, and remote skill documents cannot grant tools. Selected tools must still pass the write, blocked-type, MCP eligibility, catalog-size, and schema checks. Use `allowedTools` when you want misspelled or unavailable local names to fail explicitly rather than relying on prompt matching. `maxIterations` can only lower the host cap.
 
 For a declarative public API tool, register active `REST` Knowledge with a fixed HTTPS `url`, argument schemas in `params`, and `PublicReadOnly: true`, `Method: GET`, and `IncludeRequestBody: false` in its REST `data` template. `UrlParams` must be a query suffix (for example `?q={{$query}}`); the framework percent-encodes each substituted scalar and does not forward caller headers or follow redirects. `HeaderTemplate` is static in this mode. `ResultSelectors` can select a top-level key, and `ResultFields` can project the selected object or each object in an array. Review the endpoint to ensure that GET is read-only, and use only trusted definitions. Legacy REST definitions remain usable directly and in Symphony workflows, but must opt into this mode before an agent can call them.
 
@@ -597,6 +615,14 @@ Planning uses the request's model. The displayed catalog is enforced at dispatch
 Local tools are treated as read-only unless listed in `symphony.agentic.write-tools`, explicitly marked non-read-only, or of a blocked type. The write list takes precedence over both `read-only-tools` and `allowedTools`. Remove the old `verified-local-read-only-tools` property and list any write-capable tools before deploying; the planner cannot infer side effects. Use read-only credentials where possible. External MCP tools still have to pass the server's existing read-only chat eligibility checks, and the write list can exclude them by their qualified names. Nested agents, workflow delegation, authentication, email, and other blocked types remain unavailable. **Writes remain outside `AGENTIC`:** put them in an explicit Symphony workflow with a `HUMANLOOP` step and an explicit approval check before the write.
 
 Sync and streaming save the same successful final result. Streaming emits tool start/completion/failure notices and the final answer, not model reasoning. The total execution timeout is selected in this order: Symphony flow-item `Timeout`, Agentic Knowledge data `timeout`, then `symphony.agentic.timeout` (default `PT60S`). Use a positive ISO-8601 duration up to one hour, such as `PT90S` or `PT2M`. An override can be shorter or longer than the default. The timer covers queueing, discovery, planning, and tool calls; it does not reset after progress. It does not change action or iteration limits. A downstream client that ignores cancellation may still finish an in-flight call, so configure downstream timeouts as well.
+
+#### Troubleshooting agent runs
+
+Look for `Agentic` warnings with the request ID. The `stage` and `reason` identify failures such as invalid agent settings, tools excluded from the catalog, invalid model plans, schema violations, dispatch failures, unavailable default sources, or deadlines. A tool or source warning can occur even when the overall request succeeds with other evidence.
+
+For catalog selection, iteration budgets, model queue/call timing, tool timing, and terminal outcomes, temporarily set `logging.level.org.symphonykernel.agentic.AgenticPlanner=DEBUG`. The planner logs identifiers and operational metadata, not prompts, arguments, results, or raw exception messages.
+
+To refine a wildcard list, search INFO logs for `event=tool_invoked` and copy the `tool` values for the relevant request IDs. This records attempted invocations after guard checks, not merely discovered tools or successful outcomes.
 
 #### Remote agent skills
 
@@ -635,11 +661,25 @@ Set `allowClarification: true` in the `data` of a directly matched `AGENTIC` ent
 
 Register `RDS_DB` with the `formulaNumber` string parameter (Knowledge `params`: `{"formulaNumber":{"type":"string"}}`) before using this example. An empty parameter schema does not accept a formula number argument. A string preserves leading zeroes.
 
-The agent can pause once per request. Sync chat returns `PROCESSING` with an `AWAITING_INPUT` payload; streaming sends a `human_loop` event containing that payload and closes the stream. Send the answer as the next chat query from the same authenticated user and session. The reply is claimed once, before history routing. The same agent resumes the original question with the reply as data, previous tool evidence, and the remaining time, tool actions, and planning iterations. Waiting for the reply does not spend the execution budget; the pending-input store's separate TTL applies (five minutes by default). Tool restrictions and schema validation still apply.
+The agent can pause repeatedly within its request budget. Sync chat returns `PROCESSING` with an `AWAITING_INPUT` payload; streaming sends a `human_loop` event containing that payload and closes the stream. Send the answer as the next chat query from the same authenticated user and session. The reply is claimed once, before history routing. The same agent resumes the original question with the reply as data, previous tool evidence, and the remaining time, tool actions, and planning iterations. Waiting for the reply does not spend the execution budget; the pending-input store's separate TTL applies (five minutes by default). Tool restrictions and schema validation still apply.
 
 This opt-in does not apply to dynamic fallback or agents nested in Symphony. Use an explicit `HUMANLOOP` step for Symphony workflows. The request-ID-only resume API is not supported for agent clarifications because it lacks user and session context.
 
 For replicas that can receive replies on a different instance, use the [Redis-backed human-in-the-loop store](#redis-backed-human-in-the-loop-state) for both pending input and agent checkpoints.
+
+The host property `symphony.agentic.max-pauses` (default `10`) sets the maximum number of pauses per request and the default for entries that omit `maxPauses`. To lower an individual agent's limit, set `maxPauses` in its Knowledge data to an integer from `1` through the host cap. Clarifications and tool approvals share this limit. Each pause uses a planning iteration, and the agent needs at least one more iteration to resume; raise the iteration limit as well if needed. The action and execution-time budgets still apply.
+
+#### Approval-gated external MCP calls
+
+Writes remain excluded from normal agent tool selection. For an intentional exception, list each exact `server/tool` in both host properties `symphony.agentic.write-tools` and `symphony.agentic.approval-tools`. On the directly matched Knowledge entry, enable `allowClarification`, set a suitable `maxPauses`, provide `allowedTools` for read-only selection, and list the exact approved candidates in `approvalTools`. Wildcards cannot grant approval eligibility. Do not mark write tools as read-only.
+
+The model proposes one action at a time for these tools. Symphony sends the full JSON to the UI and waits for the request owner to reply `YES` to approve or `NO` to stop in the same session. The UI controls how to present the preview. Symphony does not truncate tool arguments or apply a separate size cap to tool-action plans, MCP approval previews, or MCP approval checkpoints. Tool schemas and limits imposed by the model provider, checkpoint storage, or MCP server still apply. The reply applies to the active checkpoint for the request, not a new tool call. A changed destination or missing approval prevents dispatch; each write sends the exact checkpointed arguments and needs its own approval. Business confirmations cannot authorize writes or override tool eligibility.
+
+When tool arguments fail schema validation, the `validate-actions` warning logs the tool, expected fields and types, supplied fields and types, and failing schema rules and paths. These diagnostics omit argument values.
+
+For troubleshooting, correlate `checkpoint_saved`, `checkpoint_claimed`, and `tool_invoked` by the original `requestId`. Enable `logging.level.org.symphonykernel.agentic.AgenticPlanner=DEBUG` for model timings, prompt sizes, action counts, and approved call timing. To record returned MCP error details as `remoteDetail` in operator warnings, set `symphony.mcp.client.log-tool-error-details=true` and restart.
+
+Independently, set `symphony.mcp.client.stream-tool-error-details=true` and restart to include MCP tool error details in agentic chat streams. Approved call failures include the details in the terminal error; read-only call failures report them as progress without changing workflow recovery. Synchronous responses remain generic. Both flags default to `false`. Details use returned text (or structured content when no text is returned), are single-line, and are limited to 2,000 characters plus a truncation marker. Remote errors can echo confidential inputs or secrets. Enable streaming only when the server's errors are appropriate for all affected chat users; enable logging only with restricted logs.
 
 #### Default Knowledge routing
 
@@ -683,26 +723,26 @@ Set the Knowledge type to `DATABASE` and store the object above as its data JSON
 
 #### JSON-backed database knowledge
 
-Register raw JSON documents with the [custom prompt provider](#custom-prompt-providers) and reference their exact, case-sensitive keys in the `DATABASE` knowledge's data JSON:
+Supply structured values in the `DATABASE` knowledge's data JSON. Host applications can resolve their own references before passing the data to Symphony; the database step does not fetch named documents:
 
 ```json
 {
   "dbname": "salesdb",
   "sqlDialect": "PostgreSQL",
-  "dbMetadataKey": "SALES_CATALOG",
-  "cannedQueriesKey": "SALES_SQL_EXAMPLES",
-  "nlsMappingsKey": "SALES_NL_MAPPINGS",
+  "dbMetadata": {"schemas":{"SALES":{"tables":{"ORDERS":{"columns":{"number":["ID"],"varchar":["STATUS"]}}}}}},
+  "cannedQueries": [{"intent":"List order statuses","sql_query":"SELECT DISTINCT status FROM SALES.ORDERS"}],
+  "nlsMappings": {"coreFallbackTables":["SALES.ORDERS"]},
   "maxRows": 100
 }
 ```
 
-| Data field | Content registered under the key |
+| Data field | Content |
 |---|---|
-| `dbMetadataKey` | Catalog such as `{"schemas":{"SALES":{"tables":{"ORDERS":{"columns":{"number":["ID"],"varchar":["STATUS"]}}}}}}`. A schema can also have a `views` object with the same shape. |
-| `cannedQueriesKey` | Optional array of examples, e.g. `[{"intent":"List order statuses","sql_query":"SELECT DISTINCT status FROM SALES.ORDERS"}]`. The step uses examples as guidance; it does not execute them directly. |
-| `nlsMappingsKey` | Optional object with `domainSynonyms`, `defaultColumnMappings`, `stopWords`, or `coreFallbackTables`. These guide object selection and generation; they do not extend the catalog scope. |
+| `dbMetadata` | Catalog object with a nonempty `schemas` object. A schema can also have a `views` object with the same shape as `tables`. |
+| `cannedQueries` | Optional array of examples. The step uses examples as guidance; it does not execute them directly. |
+| `nlsMappings` | Optional object with `domainSynonyms`, `defaultColumnMappings`, `stopWords`, or `coreFallbackTables`. These guide object selection and generation; they do not extend the catalog scope. |
 
-With `dbMetadataKey` set, an unresolved or invalid catalog fails before the target connection is opened. Neither generation nor retries use JDBC schema introspection. Optional `schemas`, `tables`, and `views` narrow the JSON scope; use qualified names when an object name is ambiguous. SQL still executes against the configured connection, and generated queries must reference in-scope, schema-qualified tables or views. Omit both optional keys to run without examples or mappings; missing or invalid optional documents are skipped. Omit all three keys to keep JDBC introspection.
+With `dbMetadata` set, an unresolved or invalid catalog fails before the target connection is opened. Neither generation nor retries use JDBC schema introspection. Optional `schemas`, `tables`, and `views` narrow the JSON scope; use qualified names when an object name is ambiguous. SQL still executes against the configured connection, and generated queries must reference in-scope, schema-qualified tables or views. Omit both optional fields to run without examples or mappings; invalid optional values are skipped. Omit all three fields to use JDBC introspection.
 
 When the catalog loads, relationships and canned SQL examples are checked against the configured table and view scope. Warnings identify the relationship or example by its position and list out-of-scope objects. Invalid examples and out-of-scope relationships are left out of prompts; they do not prevent the catalog from loading.
 
@@ -714,13 +754,7 @@ Catalog validation logs the rejection reason and any out-of-scope objects at `WA
 
 `DatabaseStep` logs generated JDBC attempts at `INFO`, including SQL, request ID, elapsed time, and either returned row count or the JDBC error message, SQL state, and vendor code. Row values are omitted by default. For troubleshooting in restricted logs, `symphony.database.log-result-preview=true` adds up to three rows within a 2,000-character JSON preview budget. SQL, JDBC error messages, and previews may contain sensitive values.
 
-If migrating from the earlier snapshot, rename the **data fields**, not the registered document names. Old fields are rejected so a stale catalog configuration cannot silently switch to JDBC discovery.
-
-| Old field | Current field |
-|---|---|
-| `dbMetadataPromptKey` | `dbMetadataKey` |
-| `predefinedQueriesPromptKey` | `cannedQueriesKey` |
-| `nlMappingsPromptKey` | `nlsMappingsKey` |
+Retired field names are rejected so a stale catalog configuration cannot silently switch to JDBC discovery.
 
 #### Custom prompt providers
 

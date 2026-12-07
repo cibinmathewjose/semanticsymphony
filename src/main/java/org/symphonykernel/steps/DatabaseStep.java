@@ -53,7 +53,6 @@ import org.symphonykernel.core.IQueryCorrectionRepository;
 import org.symphonykernel.core.ISqlFailureLearningProvider;
 import org.symphonykernel.core.ISqlFailureLearningProvider.FriendlyName;
 import org.symphonykernel.core.ISqlFailureLearningProvider.SessionDetail;
-import org.symphonykernel.providers.FileContentProvider;
 import org.symphonykernel.steps.db.DbIntrospector;
 import org.symphonykernel.steps.db.JdbcDbIntrospector;
 import org.symphonykernel.steps.db.JsonSqlCatalog;
@@ -86,8 +85,8 @@ import reactor.core.scheduler.Schedulers;
  * }
  * }</pre>
  *
- * <p>Set {@code dbMetadataKey} to a named JSON catalog to disable schema introspection.
- * The optional {@code cannedQueriesKey} and {@code nlsMappingsKey} add generation hints.
+ * <p>Set {@code dbMetadata} to a catalog object to disable schema introspection.
+ * The optional {@code cannedQueries} and {@code nlsMappings} add generation hints.
  *
  * <p>If {@code dbname} is omitted or null, the default JPA {@link javax.sql.DataSource}
  * bean is used. Otherwise, connection properties are resolved from Spring Environment
@@ -101,6 +100,16 @@ import reactor.core.scheduler.Schedulers;
  */
 @Service
 public class DatabaseStep extends BaseStep {
+    private static final String SQL_LITERAL_RULE = "- Return SQL ready to execute as-is. Use the actual supplied values "
+        + "as correctly typed SQL literals when relevant (e.g., 42 for a numeric ID, 'O''Brien' for text). "
+        + "Never output bind markers (such as :frm_id or ?) or template placeholders. "
+        + "Do not invent missing values or remove a required filter to make the query executable. "
+        + "If a required value is unavailable, do not generate a query.\n";
+    // Match quoted data/comments before looking for executable parameter markers.
+    private static final Pattern SQL_PARAMETER_TOKEN = Pattern.compile(
+        "(?is)\\bq'(?:\\[.*?\\]|\\{.*?\\}|\\(.*?\\)|<.*?>|([^\\s']).*?\\1)'"
+        + "|'(?:''|[^'])*+'|\"(?:\"\"|[^\"])*+\"|--[^\\r\\n]*|/\\*.*?\\*/|::"
+        + "|(\\?|:[A-Za-z0-9_$#]+|\\$[0-9]+|\\{\\{|\\$\\{)");
 
     private static final Logger logger = LoggerFactory.getLogger(DatabaseStep.class);
 
@@ -144,9 +153,6 @@ public class DatabaseStep extends BaseStep {
     private ISqlFailureLearningProvider failureLearningProvider;
 
     @Autowired
-    private FileContentProvider promptProvider;
-
-    @Autowired
     private ObjectProvider<EmbeddingModel> embeddings;
 
     @Autowired
@@ -155,8 +161,7 @@ public class DatabaseStep extends BaseStep {
     private volatile VectorSnapshots vectorSnapshots;
     private ScheduledExecutorService vectorWorker;
     private volatile Map<String, VectorDefinition> vectorDefinitions = Map.of();
-    private final Map<CatalogKey, JsonSqlCatalog> catalogCache = new LinkedHashMap<>(16, 0.75f, true);
-    private record CatalogKey(JsonNode config, Map<String, String> documents) { }
+    private final Map<JsonNode, JsonSqlCatalog> catalogCache = new LinkedHashMap<>(16, 0.75f, true);
     private record VectorDefinition(String knowledgeName, String database, JsonSqlCatalog.VectorColumn column,
                                     String sourceRevision) { }
 
@@ -207,7 +212,7 @@ public class DatabaseStep extends BaseStep {
                 if (!active.contains(name)) continue;
                 Knowledge kb = repository.GetByName(name);
                 if (kb == null || kb.getType() != QueryType.DATABASE) continue;
-                JsonNode config = objectMapper.readTree(kb.getData());
+                JsonNode config = readConfig(kb);
                 JsonSqlCatalog catalog = loadCatalog(config);
                 if (catalog == null) continue;
                 for (var column : catalog.vectorColumns()) {
@@ -247,41 +252,43 @@ public class DatabaseStep extends BaseStep {
         String identity = environment.getProperty("symphony.db." + db + ".url", "") + "\n"
                 + environment.getProperty("symphony.db." + db + ".username", "");
         return new VectorDefinition(kb.getName(), db, column,
-                config.path("dbMetadataKey").asText() + "\n" + kb.getName() + "\n" + db + "\n" + identity);
+                kb.getName() + "\n" + db + "\n" + identity);
+    }
+
+    private JsonNode readConfig(Knowledge kb) throws com.fasterxml.jackson.core.JsonProcessingException {
+        JsonNode config = objectMapper.reader().with(
+                com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(kb.getData());
+        if (config == null || !config.isObject()) {
+            throw new JsonSqlCatalog.ConfigurationException("Database Knowledge data must be an object.");
+        }
+        return config;
     }
 
     private JsonSqlCatalog loadCatalog(JsonNode config) {
-        if (!config.has(JsonSqlCatalog.DB_METADATA_KEY)) return compileCatalog(config, promptProvider::findNamedContent);
-        Map<String, String> documents = new LinkedHashMap<>();
-        long characters = 0;
-        for (String field : List.of(JsonSqlCatalog.DB_METADATA_KEY, "cannedQueriesKey", "nlsMappingsKey")) {
-            JsonNode reference = config.path(field);
-            if (reference.isTextual() && !reference.asText().isBlank()) {
-                String key = reference.asText().strip();
-                if (!documents.containsKey(key)) {
-                    String content = promptProvider.findNamedContent(key);
-                    documents.put(key, content);
-                    characters += content == null ? 0 : content.length();
-                }
+        if (!config.has(JsonSqlCatalog.DB_METADATA) || config.toString().length() > 1_000_000) {
+            return compileCatalog(config);
+        }
+        // The resolved values are part of the key, so prompt refresh cannot reuse stale catalogs.
+        synchronized (catalogCache) {
+            JsonSqlCatalog cached = catalogCache.get(config);
+            if (cached != null) {
+                return cached;
             }
         }
-        if (characters > 1_000_000) return compileCatalog(config, documents::get);
-        var key = new CatalogKey(config, documents);
+        JsonSqlCatalog compiled = compileCatalog(config);
         synchronized (catalogCache) {
-            JsonSqlCatalog cached = catalogCache.get(key);
-            if (cached != null) return cached;
-        }
-        JsonSqlCatalog compiled = compileCatalog(config, documents::get);
-        synchronized (catalogCache) {
-            catalogCache.put(key, compiled);
-            if (catalogCache.size() > 8) catalogCache.remove(catalogCache.keySet().iterator().next());
+            catalogCache.put(config, compiled);
+            if (catalogCache.size() > 8) {
+                catalogCache.remove(catalogCache.keySet().iterator().next());
+            }
         }
         return compiled;
     }
 
-    private JsonSqlCatalog compileCatalog(JsonNode config, java.util.function.Function<String, String> lookup) {
+    private JsonSqlCatalog compileCatalog(JsonNode config) {
         return JsonSqlCatalog.load(objectMapper, config, parseStringArray(config.get("schemas")),
-                parseStringArray(config.get("tables")), parseStringArray(config.get("views")), lookup);
+                parseStringArray(config.get("tables")), parseStringArray(config.get("views")));
     }
 
     private ArrayNode semanticSearch(Knowledge kb, JsonNode config, JsonSqlCatalog catalog, JsonNode request,
@@ -408,6 +415,15 @@ public class DatabaseStep extends BaseStep {
 
     /** Executes once and reports progress, with SQL omitted unless explicitly enabled. */
     public ChatResponse getResponse(ExecutionContext ctx, Consumer<String> progress) {
+        return getResponse(ctx, progress, false);
+    }
+
+    /** Executes a standalone agent lookup without rewriting it against the parent conversation. */
+    public ChatResponse getResponseForLookup(ExecutionContext ctx, Consumer<String> progress) {
+        return getResponse(ctx, progress, true);
+    }
+
+    private ChatResponse getResponse(ExecutionContext ctx, Consumer<String> progress, boolean standaloneLookup) {
         Knowledge kb = ctx.getKnowledge();
         ArrayNode jsonArray = objectMapper.createArrayNode();
         ChatResponse response = new ChatResponse();
@@ -418,7 +434,7 @@ public class DatabaseStep extends BaseStep {
         boolean catalogQuerySkipped = false;
 
         try {
-            JsonNode config = objectMapper.readTree(kb.getData());
+            JsonNode config = readConfig(kb);
             String dbName = config.has("dbname") ? config.get("dbname").asText(null) : null;
             database = dbName;
             int maxRows = config.has("maxRows") ? config.get("maxRows").asInt() : DEFAULT_MAX_ROWS;
@@ -454,12 +470,14 @@ public class DatabaseStep extends BaseStep {
                 return resp;
             }
 
-            // Step 1: Rewrite the question using chat history for better context
             originalQuestion = userQuery;
             progress.accept("Preparing database request...");
-            String chatHistoryText = buildChatHistoryText(ctx.getChatHistory());
-            String rewrittenQuery = rewriteQuestion(userQuery, chatHistoryText, ctx.getModelName());
-            logger.info("Original query: {} | Rewritten query: {}", userQuery, rewrittenQuery);
+            String chatHistoryText = standaloneLookup ? "" : buildChatHistoryText(ctx.getChatHistory());
+            String rewrittenQuery = standaloneLookup ? userQuery
+                    : rewriteQuestion(userQuery, chatHistoryText, ctx.getModelName());
+            if (!standaloneLookup) {
+                logger.info("Original query: {} | Rewritten query: {}", userQuery, rewrittenQuery);
+            }
             String userDirections = loadUserDirections(dbName, ctx);
             String knowledgePrompt = kb.getSystemPrompt();
             if (knowledgePrompt != null && TemplateResolver.hasPlaceholders(knowledgePrompt)) {
@@ -585,12 +603,9 @@ public class DatabaseStep extends BaseStep {
             progress.accept("Revising database query...");
             if (retryContext == null) {
                 retryContext = catalog.promptContext(question, true, friendlyNames);
-                if (!contextVariables.isBlank()) {
-                    retryContext += "\n\nAvailable context variables:\n" + contextVariables;
-                }
             }
             sql = correctFailedQuery(question, sql, failureReason, retryContext, instructions,
-                loadSharedFailureHints(dbName), userDirections, ctx.getModelName());
+                loadSharedFailureHints(dbName), contextVariables, userDirections, ctx.getModelName());
         }
     }
 
@@ -618,18 +633,20 @@ public class DatabaseStep extends BaseStep {
                         progress.accept("Generating database query...");
                         String generatedSql = generateQuery(rewrittenQuery, schemaDescription,
                                 contextVariables, knowledgePrompt, chatHistoryText, learnings, userDirections, ctx.getModelName());
-                        reportExecutingQuery(generatedSql, progress);
                         try {
+                            reportExecutingQuery(generatedSql, progress);
                             jsonArray.addAll(executeGeneratedQuery(connection, generatedSql, maxRows, dbName, ctx.getRequestId()));
                             successfulSql.accept(generatedSql);
-                        } catch (SQLException e) {
-                            recordSharedFailure(dbName, e);
+                        } catch (SQLException | SecurityException e) {
+                            if (e instanceof SQLException sqlError) {
+                                recordSharedFailure(dbName, sqlError);
+                            }
                             // Single-shot also gets error correction now
                             logger.warn("Single-shot query failed: {}. Attempting LLM correction...", e.getMessage());
                             progress.accept("Revising database query...");
                             String correctedSql = correctFailedQuery(rewrittenQuery, generatedSql,
                                     e.getMessage(), schemaDescription, knowledgePrompt,
-                                    loadRelevantLearnings(dbName, objects), userDirections, ctx.getModelName());
+                                    loadRelevantLearnings(dbName, objects), contextVariables, userDirections, ctx.getModelName());
                             reportExecutingQuery(correctedSql, progress);
                             try {
                                 jsonArray.addAll(executeGeneratedQuery(connection, correctedSql, maxRows, dbName, ctx.getRequestId()));
@@ -717,7 +734,7 @@ public class DatabaseStep extends BaseStep {
                         // Use dedicated correction prompt for retries
                         progress.accept("Revising database query...");
                         sql = correctFailedQuery(userQuery, lastFailedSql, lastErrorMessage,
-                            schemaDescription, knowledgePrompt, tableLearnings, userDirections, modelName);
+                            schemaDescription, knowledgePrompt, tableLearnings, previousContext, userDirections, modelName);
                     } else {
                         progress.accept("Generating database query...");
                         sql = generateIterativeQuery(
@@ -857,6 +874,7 @@ public class DatabaseStep extends BaseStep {
                 + "- Output ONLY the SELECT statement, nothing else\n"
                 + "- Do not include ```sql markers or code fences\n"
                 + "- Do not add a semicolon at the end\n"
+                + SQL_LITERAL_RULE
                 + "- Use friendly column aliases with underscores (e.g., Order_Count instead of COUNT(*))\n"
                 + "- For string comparisons, use UPPER() on both sides\n"
                 + "- Always include the schema name prefix for tables and views\n"
@@ -1068,6 +1086,7 @@ public class DatabaseStep extends BaseStep {
                 + "- Output ONLY the SELECT statement, nothing else\n"
                 + "- Do not include ```sql markers or code fences\n"
                 + "- Do not add a semicolon at the end\n"
+                + SQL_LITERAL_RULE
                 + "- Use friendly column aliases with underscores (e.g., Order_Count instead of COUNT(*))\n"
                 + "- For string comparisons, use UPPER() on both sides\n"
                 + "- Always include the schema name prefix for tables and views\n"
@@ -1154,7 +1173,7 @@ public class DatabaseStep extends BaseStep {
      */
     private String correctFailedQuery(String userQuery, String failedSql, String errorMessage,
                            String schemaDescription, String knowledgePrompt, String learnings,
-                           String userDirections, String modelName) {
+                           String contextVariables, String userDirections, String modelName) {
         String systemPrompt = "You are an expert SQL debugger. A SQL query failed with an error. "
                 + "Analyze the error and generate a corrected query.\n\n"
                 + "Database Schema:\n" + schemaDescription + "\n\n"
@@ -1164,6 +1183,7 @@ public class DatabaseStep extends BaseStep {
                 + "- Output ONLY the corrected SELECT statement, nothing else\n"
                 + "- Do not include ```sql markers or code fences\n"
                 + "- Do not add a semicolon at the end\n"
+                + SQL_LITERAL_RULE
                 + "- Analyze the error carefully — common issues include:\n"
                 + "  - Wrong column names (check schema for exact names)\n"
                 + "  - Missing schema prefix on table/view names\n"
@@ -1181,6 +1201,7 @@ public class DatabaseStep extends BaseStep {
         String userPrompt = "Original Question: " + userQuery
                 + "\n\nFailed SQL:\n" + failedSql
                 + "\n\nError Message: " + errorMessage
+            + (contextVariables.isBlank() ? "" : "\n\nAvailable context values:\n" + contextVariables)
                 + userDirections
                 + "\n\nGenerate the CORRECTED SQL query that fixes this error.";
 
@@ -1373,6 +1394,12 @@ public class DatabaseStep extends BaseStep {
 
         if (FORBIDDEN_SQL_PATTERN.matcher(sql).find()) {
             throw new SecurityException("Generated SQL contains forbidden operations. Only read-only SELECT is allowed.");
+        }
+        var tokens = SQL_PARAMETER_TOKEN.matcher(sql);
+        while (tokens.find()) {
+            if (tokens.group(2) != null) {
+                throw new SecurityException("Generated SQL contains unfilled parameters. Use supplied values as SQL literals, not placeholders.");
+            }
         }
     }
 

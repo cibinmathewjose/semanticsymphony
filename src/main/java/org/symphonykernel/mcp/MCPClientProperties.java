@@ -25,6 +25,28 @@ public class MCPClientProperties {
     private Duration requestTimeout = Duration.ofSeconds(20);
     private Duration initializationTimeout = Duration.ofSeconds(20);
     private int maxToolDiscoveryPages = 10;
+    private boolean logToolErrorDetails;
+    private boolean streamToolErrorDetails;
+
+    /** @return whether agentic streams may include remote tool error details */
+    public boolean isStreamToolErrorDetails() {
+        return streamToolErrorDetails;
+    }
+
+    /** @param enabled whether to include remote tool error details in agentic streams */
+    public void setStreamToolErrorDetails(boolean enabled) {
+        streamToolErrorDetails = enabled;
+    }
+
+    /** @return whether to log potentially sensitive remote tool error details */
+    public boolean isLogToolErrorDetails() {
+        return logToolErrorDetails;
+    }
+
+    /** @param enabled whether to log remote tool error details */
+    public void setLogToolErrorDetails(boolean enabled) {
+        logToolErrorDetails = enabled;
+    }
 
     /** @return deadline for each MCP request */
     public Duration getRequestTimeout() {
@@ -78,6 +100,8 @@ public class MCPClientProperties {
 
     /** Describes an external MCP server endpoint. */
     public static class ServerConfig {
+        // Set only on registrations loaded from Knowledge, not from host properties.
+        String knowledgeSource;
         private String name;
         private String url;
         private boolean enabled = true;
