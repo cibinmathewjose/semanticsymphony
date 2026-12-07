@@ -9,6 +9,7 @@ import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IPluginLoader;
 import org.symphonykernel.core.IStep;
@@ -57,7 +58,7 @@ public class ToolStep extends BaseStep {
                     Map<String, JsonNode> resolvedValues = context.getResolvedValues();
                     systemPrompt = templateResolver.resolvePlaceholders(systemPrompt, resolvedValues);
                 }
-                String result = azureOpenAIHelper.execute(new LLMRequest(systemPrompt, "", null, context.getModelName(),true));
+                String result = azureOpenAIHelper.execute(new LLMRequest(AnswerFormat.withMarkdownDefault(systemPrompt), "", null, context.getModelName(), true));
                 a = makeResponseObject(result);
             } else {
                 throw new IllegalArgumentException("Tool or system prompt not specified in knowledge data");
@@ -96,7 +97,7 @@ public class ToolStep extends BaseStep {
                      Map<String, JsonNode> resolvedValues = context.getResolvedValues();
                      systemPrompt = templateResolver.resolvePlaceholders(systemPrompt, resolvedValues);
                  }
-                 return azureOpenAIHelper.streamExecute(new LLMRequest(systemPrompt, "", null, context.getModelName(), true)).doOnNext(responseAccumulator::append)
+                 return azureOpenAIHelper.streamExecute(new LLMRequest(AnswerFormat.withMarkdownDefault(systemPrompt), "", null, context.getModelName(), true)).doOnNext(responseAccumulator::append)
                          .doFinally(signalType -> {
                              saveStepData(context, responseAccumulator.toString());
                          });

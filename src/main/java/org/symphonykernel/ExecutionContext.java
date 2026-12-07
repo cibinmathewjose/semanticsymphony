@@ -14,6 +14,7 @@ import java.util.Map;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
+import org.symphonykernel.agentic.AgenticCheckpoint;
 import org.symphonykernel.config.Constants;
 import org.symphonykernel.core.IHttpHeaderProvider;
 
@@ -94,6 +95,16 @@ public class ExecutionContext {
     Map<String, JsonNode> resolvedValues;
 
     FlowItem currentFlowItem;
+
+    private AgenticCheckpoint.Reply agenticReply;
+
+    public AgenticCheckpoint.Reply getAgenticReply() {
+        return agenticReply;
+    }
+
+    public void setAgenticReply(AgenticCheckpoint.Reply agenticReply) {
+        this.agenticReply = agenticReply;
+    }
 
     /**
      * Default constructor for ExecutionContext.

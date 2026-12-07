@@ -8,6 +8,7 @@
 package org.symphonykernel;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 
 /**
  * Represents a flow item with prompts and payload information.
@@ -37,6 +38,30 @@ public class FlowItem {
      */
     @JsonProperty("SystemPrompt")
     public String SystemPrompt;
+
+    @JsonProperty("UserPrompt")
+    private String userPrompt;
+
+    @JsonProperty("Timeout")
+    private String timeout;
+
+    @JsonProperty("MaxPromptChars")
+    private JsonNode maxPromptChars;
+
+    /** Returns the optional character budget for this agent's planning prompt. */
+    public JsonNode getMaxPromptChars() {
+        return maxPromptChars;
+    }
+
+    /** Returns the optional ISO-8601 execution timeout for this agent invocation. */
+    public String getTimeout() {
+        return timeout;
+    }
+
+    /** Returns the configured task for an agentic flow item. */
+    public String getUserPrompt() {
+        return userPrompt;
+    }
     
     /**
      * Gets the name of the flow item.
@@ -208,6 +233,9 @@ public class FlowItem {
 		copy.jsonPath = this.jsonPath;
 		copy.required = this.required;
 		copy.SystemPrompt = this.SystemPrompt;
+        copy.userPrompt = this.userPrompt;
+        copy.timeout = this.timeout;
+        copy.maxPromptChars = this.maxPromptChars == null ? null : this.maxPromptChars.deepCopy();
 		return copy;
 	}
     

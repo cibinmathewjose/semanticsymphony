@@ -1,10 +1,12 @@
 package org.symphonykernel.steps;
 
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.stereotype.Service;
+import org.symphonykernel.agentic.AgenticCheckpoint;
 
 /**
  * Default in-memory implementation for {@link HumanInLoopStateStore}.
@@ -17,14 +19,26 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     private final ConcurrentHashMap<String, CompletableFuture<String>> pendingInputs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> submittedInputs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> pendingQuestions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> agentGenerations = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> pendingCreatedAt = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> pendingRequestToSession = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> pendingSessionToRequest = new ConcurrentHashMap<>();
+    private record SessionOwner(String session, String user) { }
+
+    private final ConcurrentHashMap<String, SessionOwner> pendingRequestToSession = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<SessionOwner, String> pendingSessionToRequest = new ConcurrentHashMap<>();
 
     @Override
     public void putPending(String requestId, String sessionId, String question, CompletableFuture<String> future) {
+        putPending(requestId, sessionId, null, question, future);
+    }
+
+    @Override
+    public synchronized void putPending(String requestId, String sessionId, String user, String question,
+            CompletableFuture<String> future) {
         if (requestId == null || requestId.isBlank()) {
             return;
+        }
+        if (isAwaitingInput(requestId)) {
+            throw new IllegalStateException("A pending input already exists for this request");
         }
         if (future != null) {
             pendingInputs.put(requestId, future);
@@ -35,13 +49,23 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
         pendingQuestions.put(requestId, question);
         pendingCreatedAt.put(requestId, System.currentTimeMillis());
         if (sessionId != null && !sessionId.isBlank()) {
-            pendingRequestToSession.put(requestId, sessionId);
-            pendingSessionToRequest.put(sessionId, requestId);
+            var owner = new SessionOwner(sessionId, user);
+            pendingRequestToSession.put(requestId, owner);
+            pendingSessionToRequest.put(owner, requestId);
         }
     }
 
     @Override
-    public boolean submitInput(String requestId, String userInput) {
+    public synchronized void putAgenticPending(WorkflowCheckpoint checkpoint, String sessionId, String user) {
+        String id = checkpoint.getRequestId();
+        putPending(id, sessionId, user, checkpoint.getAgenticState().question(), null);
+        String generation = UUID.randomUUID().toString();
+        agentGenerations.put(id, generation);
+        checkpoint.setGeneration(generation);
+    }
+
+    @Override
+    public synchronized boolean submitInput(String requestId, String userInput) {
         if (isExpired(requestId)) {
             clearPending(requestId);
             return false;
@@ -58,7 +82,7 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     }
 
     @Override
-    public String getPendingQuestion(String requestId) {
+    public synchronized String getPendingQuestion(String requestId) {
         if (isExpired(requestId)) {
             clearPending(requestId);
             return null;
@@ -67,7 +91,7 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     }
 
     @Override
-    public boolean isAwaitingInput(String requestId) {
+    public synchronized boolean isAwaitingInput(String requestId) {
         if (isExpired(requestId)) {
             clearPending(requestId);
             return false;
@@ -77,10 +101,15 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
 
     @Override
     public String getPendingRequestIdBySession(String sessionId) {
+        return getPendingRequestIdBySession(sessionId, null);
+    }
+
+    @Override
+    public synchronized String getPendingRequestIdBySession(String sessionId, String user) {
         if (sessionId == null || sessionId.isBlank()) {
             return null;
         }
-        String requestId = pendingSessionToRequest.get(sessionId);
+        String requestId = pendingSessionToRequest.get(new SessionOwner(sessionId, user));
         if (requestId == null || requestId.isBlank()) {
             return null;
         }
@@ -92,7 +121,7 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     }
 
     @Override
-    public String consumeSubmittedInput(String requestId) {
+    public synchronized String consumeSubmittedInput(String requestId) {
         if (isExpired(requestId)) {
             clearPending(requestId);
             return null;
@@ -101,17 +130,31 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     }
 
     @Override
-    public void clearPending(String requestId) {
+    public synchronized String claimAnswer(WorkflowCheckpoint checkpoint, String answer) {
+        String id = checkpoint.getRequestId();
+        if (!isAwaitingInput(id)) return null;
+        String generation = agentGenerations.get(id);
+        if (checkpoint.getAgenticState() != null ? generation == null || !generation.equals(checkpoint.getGeneration())
+            : generation != null) {
+            return null;
+        }
+        String selected = checkpoint.getAgenticState() != null
+                ? (AgenticCheckpoint.validAnswer(answer) ? answer : null)
+                : (answer == null || answer.isBlank() ? consumeSubmittedInput(id) : answer);
+        if (selected != null) clearPending(id);
+        return selected;
+    }
+
+    @Override
+    public synchronized void clearPending(String requestId) {
         pendingInputs.remove(requestId);
         submittedInputs.remove(requestId);
         pendingQuestions.remove(requestId);
+        agentGenerations.remove(requestId);
         pendingCreatedAt.remove(requestId);
-        String sessionId = pendingRequestToSession.remove(requestId);
-        if (sessionId != null) {
-            String mappedRequestId = pendingSessionToRequest.get(sessionId);
-            if (requestId.equals(mappedRequestId)) {
-                pendingSessionToRequest.remove(sessionId);
-            }
+        SessionOwner owner = pendingRequestToSession.remove(requestId);
+        if (owner != null) {
+            pendingSessionToRequest.remove(owner, requestId);
         }
     }
 

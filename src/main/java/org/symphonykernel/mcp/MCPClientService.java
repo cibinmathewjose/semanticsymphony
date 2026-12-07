@@ -28,6 +28,7 @@ import org.symphonykernel.core.IknowledgeBase;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -90,7 +91,6 @@ public class MCPClientService {
     /** Map of connected MCP sync clients keyed by server name. */
     private final ConcurrentHashMap<String, McpSyncClient> clients = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, MCPClientProperties.ServerConfig> configuredServers = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Object> serverLocks = new ConcurrentHashMap<>();
 
     /** Initializes configured MCP server registrations. */
     @PostConstruct
@@ -107,8 +107,8 @@ public class MCPClientService {
     public synchronized Map<String, Object> reloadRegistrations() {
         closeClients();
         clients.clear();
-        serverLocks.clear();
 
+        toolRegistry.clearExternalTools();
         toolRegistry.refreshRegistry();
 
         List<MCPClientProperties.ServerConfig> allServers = resolveAllServerRegistrations();
@@ -146,10 +146,9 @@ public class MCPClientService {
 
     /** Closes all MCP client connections. */
     @PreDestroy
-    public void cleanup() {
+    public synchronized void cleanup() {
         closeClients();
         clients.clear();
-        serverLocks.clear();
     }
 
     private void closeClients() {
@@ -176,6 +175,10 @@ public class MCPClientService {
             }
 
             String resolvedAuthKey = resolveAuthKey(server);
+            if (requiresAuthKey(server) && resolvedAuthKey == null) {
+                logger.warn("MCP server '{}' is unavailable: no configured API key", server.getName());
+                return false;
+            }
             String url = applyQueryAuthIfConfigured(server.getUrl(), server, resolvedAuthKey);
 
             McpSyncClient client = null;
@@ -307,7 +310,14 @@ public class MCPClientService {
                 throw new IllegalStateException("MCP tool discovery returned a repeated cursor");
             }
         } while (cursor != null && !cursor.isBlank());
-        descriptors.forEach(toolRegistry::registerExternalTool);
+        var registration = configuredServers.get(serverName);
+        if (registration != null && registration.knowledgeSource != null) {
+            java.util.function.BooleanSupplier available = () -> configuredServers.get(serverName) == registration
+                    && isRegistrationActive(registration);
+            descriptors.forEach(tool -> toolRegistry.registerExternalTool(tool, available));
+        } else {
+            descriptors.forEach(toolRegistry::registerExternalTool);
+        }
         logger.info("Discovered {} tools from MCP server '{}'", descriptors.size(), serverName);
     }
 
@@ -380,19 +390,10 @@ public class MCPClientService {
                 if (kb == null || kb.getType() != QueryType.MCP) {
                     continue;
                 }
-                JsonNode node = parseNode(kb.getData());
-                if (!looksLikeMcpServerRegistration(node)) {
-                    continue;
-                }
-                JsonNode nested = node.path("mcpServers");
-                if (nested.isObject()) {
-                    nested.fields().forEachRemaining(entry -> {
-                        if (entry.getValue().hasNonNull("url")) {
-                            servers.add(toServerConfig(resolveRegistration(entry.getKey(), entry.getValue())));
-                        }
-                    });
-                } else {
-                    servers.add(toServerConfig(resolveRegistration(name, node)));
+                for (ServerRegistration registration : knowledgeRegistrations(name, kb.getData(), objectMapper)) {
+                    var server = toServerConfig(registration);
+                    server.knowledgeSource = name;
+                    servers.add(server);
                 }
             } catch (Exception e) {
                 logger.warn("Skipping MCP KB registration '{}' due to parse error: {}", name, e.getMessage());
@@ -401,18 +402,40 @@ public class MCPClientService {
         return servers;
     }
 
-    private JsonNode parseNode(String json) {
+    /** Returns enabled server names declared by a server-registration Knowledge entry. */
+    public static List<String> knowledgeRegistrationServerNames(Knowledge knowledge, ObjectMapper mapper) {
+        if (knowledge == null || knowledge.getType() != QueryType.MCP || knowledge.getName() == null) return List.of();
+        return knowledgeRegistrations(knowledge.getName(), knowledge.getData(), mapper).stream()
+                .filter(registration -> registration.node().path("enabled").asBoolean(true))
+                .map(ServerRegistration::name).distinct().sorted().toList();
+    }
+
+    private static List<ServerRegistration> knowledgeRegistrations(String name, String data, ObjectMapper mapper) {
+        JsonNode node = parseNode(data, mapper);
+        if (!looksLikeMcpServerRegistration(node)) return List.of();
+        JsonNode nested = node.path("mcpServers");
+        if (!nested.isObject()) return List.of(resolveRegistration(name, node));
+        List<ServerRegistration> registrations = new ArrayList<>();
+        nested.fields().forEachRemaining(entry -> {
+            if (entry.getValue().hasNonNull("url")) {
+                registrations.add(resolveRegistration(entry.getKey(), entry.getValue()));
+            }
+        });
+        return registrations;
+    }
+
+    private static JsonNode parseNode(String json, ObjectMapper mapper) {
         if (json == null || json.isBlank()) {
             return null;
         }
         try {
-            return objectMapper.readTree(json);
+            return mapper.readTree(json);
         } catch (Exception e) {
             return null;
         }
     }
 
-    private boolean looksLikeMcpServerRegistration(JsonNode node) {
+    private static boolean looksLikeMcpServerRegistration(JsonNode node) {
         if (node == null || !node.isObject()) {
             return false;
         }
@@ -482,6 +505,7 @@ public class MCPClientService {
         config.setAuthType(resolvedNode.path("authType").asText(null));
         config.setAuthHeaderName(resolvedNode.path("authHeaderName").asText(null));
         config.setAuthKeyRef(resolvedNode.path("authKeyRef").asText(null));
+        config.setSkillName(resolvedNode.path("skillName").asText(null));
         config.setAuthKey(resolvedNode.path("authKey").asText(null));
         config.setAuthQueryParamName(resolvedNode.path("authQueryParamName").asText(null));
 
@@ -497,7 +521,7 @@ public class MCPClientService {
                 }
                 config.setAuthKey(token);
                 if (token.startsWith("<") && token.endsWith(">")) {
-                    logger.warn("MCP Authorization token for server '{}' appears to be a placeholder value: {}", config.getName(), token);
+                    logger.warn("MCP Authorization token for server '{}' appears to be a placeholder", config.getName());
                 }
             } else {
                 String apiKey = headersNode.path("x-api-key").asText(null);
@@ -511,22 +535,46 @@ public class MCPClientService {
         return config;
     }
 
-    private String resolveAuthKey(MCPClientProperties.ServerConfig server) {
-        if (server == null) {
+    String resolveAuthKey(MCPClientProperties.ServerConfig server) {
+        if (!requiresAuthKey(server)) {
             return null;
         }
         if (server.getAuthKey() != null && !server.getAuthKey().isBlank()) {
             return server.getAuthKey();
         }
         String ref = server.getAuthKeyRef();
-        if (ref == null || ref.isBlank()) {
+        if (ref != null && !ref.isBlank()) {
+            return readAuthKey(ref);
+        }
+        String key = conventionalAuthKey(server.getName());
+        return key != null ? key : conventionalAuthKey(server.getSkillName());
+    }
+
+    private boolean requiresAuthKey(MCPClientProperties.ServerConfig server) {
+        return switch (normalizeAuthType(server)) {
+            case AUTH_TYPE_BEARER, AUTH_TYPE_API_KEY_HEADER, AUTH_TYPE_API_KEY_QUERY -> true;
+            default -> false;
+        };
+    }
+
+    private String conventionalAuthKey(String name) {
+        if (name == null || !name.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")) {
             return null;
         }
+        String suffix = name.toLowerCase(Locale.ROOT).replace('-', '_').replace('.', '_');
+        String key = readAuthKey("api_key_" + suffix);
+        if (key == null) {
+            key = readAuthKey("API_KEY_" + suffix.toUpperCase(Locale.ROOT));
+        }
+        return key != null ? key : readAuthKey(suffix.toUpperCase(Locale.ROOT) + "_API_KEY");
+    }
+
+    private String readAuthKey(String ref) {
         String value = environment.getProperty(ref);
         if (value == null || value.isBlank()) {
             value = System.getenv(ref);
         }
-        return value;
+        return value == null || value.isBlank() ? null : value;
     }
 
     private String applyQueryAuthIfConfigured(String baseUrl, MCPClientProperties.ServerConfig server, String key) {
@@ -618,7 +666,7 @@ public class MCPClientService {
 
         List<MCPClientProperties.ServerConfig> candidates = configuredServers.values().stream()
                 .filter(Objects::nonNull)
-            .filter(server -> server.isEnabled())
+                .filter(this::isRegistrationActive)
                 .filter(server -> !clients.containsKey(server.getName()))
                 .sorted(Comparator
                         .comparingInt((MCPClientProperties.ServerConfig server) -> scoreServerForQuery(server, query))
@@ -665,28 +713,35 @@ public class MCPClientService {
             return null;
         }
 
+        var registration = configuredServers.get(serverName);
+        if (registration != null && !isRegistrationActive(registration)) {
+            return null;
+        }
+
         McpSyncClient existing = clients.get(serverName);
         if (existing != null) {
             return existing;
         }
 
-        MCPClientProperties.ServerConfig server = configuredServers.get(serverName);
-        if (server == null) {
-            return null;
-        }
-
-        Object lock = serverLocks.computeIfAbsent(serverName, key -> new Object());
-        synchronized (lock) {
+        // Do not publish a connection built from a registration that has just been reloaded.
+        synchronized (this) {
             existing = clients.get(serverName);
             if (existing != null) {
                 return existing;
             }
-            boolean connected = connectToServer(server);
-            if (!connected) {
+            var server = configuredServers.get(serverName);
+            if (server == null || server != registration && !isRegistrationActive(server) || !connectToServer(server)) {
                 return null;
             }
             return clients.get(serverName);
         }
+    }
+
+    private boolean isRegistrationActive(MCPClientProperties.ServerConfig server) {
+        if (!server.isEnabled()) return false;
+        if (server.knowledgeSource == null) return true;
+        Knowledge source = knowledgeBase.GetByName(server.knowledgeSource);
+        return knowledgeRegistrationServerNames(source, objectMapper).contains(server.getName());
     }
 
     /** Lists only the selected server's tools, connecting it on demand. */
@@ -706,7 +761,8 @@ public class MCPClientService {
     public boolean isChatToolAllowed(String serverName, MCPToolDescriptor tool) {
         MCPClientProperties.ServerConfig server = configuredServers.get(serverName);
         String prefix = serverName + "/";
-        if (server == null || !tool.getName().startsWith(prefix) || Boolean.FALSE.equals(tool.getReadOnlyHint())) {
+        if (server == null || !isRegistrationActive(server) || !tool.getName().startsWith(prefix)
+            || Boolean.FALSE.equals(tool.getReadOnlyHint())) {
             return false;
         }
         return Boolean.TRUE.equals(tool.getReadOnlyHint())
@@ -728,23 +784,27 @@ public class MCPClientService {
         String serverName = parts[0];
         String toolName = parts[1];
 
-        McpSyncClient client = clients.get(serverName);
+        McpSyncClient client = ensureConnected(serverName);
         if (client == null) {
-            client = ensureConnected(serverName);
-        }
-        if (client == null) {
-            MCPClientProperties.ServerConfig server = configuredServers.get(serverName);
-            String url = server != null ? server.getUrl() : "<unknown-url>";
-            throw new IllegalStateException(
-                    "MCP server is not connected. "
-                            + "Check that URL is the exact SSE endpoint and auth is valid. "
-                            + "Expected HTTP 200 + text/event-stream. "
-                            + "server='" + serverName + "', url='" + url + "'");
+            throw new ToolCallFailure(ToolCallFailure.Kind.NOT_CONNECTED, "MCP server is not connected.", null);
         }
 
-        McpSchema.CallToolResult result = client.callTool(new McpSchema.CallToolRequest(toolName, arguments));
+        McpSchema.CallToolResult result;
+        try {
+            result = client.callTool(new McpSchema.CallToolRequest(toolName, arguments));
+        } catch (RuntimeException ex) {
+            throw new ToolCallFailure(ToolCallFailure.Kind.CALL_FAILED, "MCP call did not return a tool result.", ex);
+        }
+        if (result == null) {
+            throw new ToolCallFailure(ToolCallFailure.Kind.CALL_FAILED, "MCP call did not return a tool result.", null);
+        }
         if (Boolean.TRUE.equals(result.isError())) {
-            throw new IllegalStateException("The MCP tool reported an execution error");
+            boolean logDetails = clientProperties != null && clientProperties.isLogToolErrorDetails();
+            boolean streamDetails = clientProperties != null && clientProperties.isStreamToolErrorDetails();
+            String detail = logDetails || streamDetails ? toolErrorDetail(result) : null;
+            throw new ToolCallFailure(ToolCallFailure.Kind.TOOL_REPORTED_ERROR,
+                "The MCP tool reported an execution error.", null, logDetails ? detail : null,
+                streamDetails && detail != null && !detail.isBlank() ? detail : null);
         }
         if (result.structuredContent() != null) {
             return objectMapper.valueToTree(result.structuredContent()).toString();
@@ -759,6 +819,104 @@ public class MCPClientService {
             return sb.length() == 0 ? "{}" : sb.toString();
         }
         return "{}";
+    }
+
+    private static String toolErrorDetail(McpSchema.CallToolResult result) {
+        int limit = 2000;
+        StringBuilder detail = new StringBuilder();
+        if (result.content() != null) {
+            for (McpSchema.Content content : result.content()) {
+                if (content instanceof McpSchema.TextContent text && text.text() != null && !text.text().isBlank()) {
+                    if (detail.length() > 0) {
+                        detail.append(' ');
+                    }
+                    detail.append(text.text(), 0, Math.min(text.text().length(), limit - detail.length()));
+                    if (detail.length() >= limit) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (detail.length() == 0 && result.structuredContent() != null) {
+            String structured = result.structuredContent().toString();
+            detail.append(structured, 0, Math.min(limit, structured.length()));
+        }
+        if (detail.length() == 0) {
+            return null;
+        }
+        boolean capped = detail.length() == limit;
+        return detail.toString().replaceAll("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]", " ") + (capped ? "…" : "");
+    }
+
+    /** Identifies the configured route and discovered tool schema without exposing credentials. */
+    public synchronized String approvalDestination(String fullToolName) {
+        int slash = fullToolName.indexOf('/');
+        var server = slash > 0 ? configuredServers.get(fullToolName.substring(0, slash)) : null;
+        if (server == null || !isRegistrationActive(server) || server.getUrl() == null || server.getUrl().isBlank()) {
+            return null;
+        }
+        var tool = toolRegistry.getTool(fullToolName);
+        if (tool == null || !QUERY_TYPE_EXTERNAL.equals(tool.getQueryType())) return null;
+        try {
+            byte[] route = objectMapper.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValueAsBytes(java.util.Arrays.asList(fullToolName, server.getUrl(), resolveTransportMode(server),
+                            server.getAuthType(), server.getAuthHeaderName(), server.getAuthQueryParamName(),
+                            server.getAuthKeyRef(), server.getSkillName(), tool.getInputSchema()));
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(route);
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | java.security.NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("Approval destination validation unavailable.", ex);
+        }
+    }
+
+    /** Prevents a registration reload between destination verification and dispatch. */
+    public synchronized String callApprovedTool(String fullToolName, Map<String, Object> arguments, String destinationId) {
+        String currentDestination;
+        try {
+            currentDestination = approvalDestination(fullToolName);
+        } catch (RuntimeException ex) {
+            throw new ToolCallFailure(ToolCallFailure.Kind.DESTINATION_UNVERIFIED,
+                    "The approved MCP destination could not be verified.", ex);
+        }
+        if (destinationId == null || !destinationId.equals(currentDestination)) {
+            throw new ToolCallFailure(ToolCallFailure.Kind.DESTINATION_UNVERIFIED,
+                    "The approved MCP destination or tool schema changed or is unavailable.", null);
+        }
+        return callTool(fullToolName, arguments);
+    }
+
+    public static final class ToolCallFailure extends IllegalStateException {
+        public enum Kind { DESTINATION_UNVERIFIED, NOT_CONNECTED, TOOL_REPORTED_ERROR, CALL_FAILED }
+
+        private final Kind kind;
+        private final transient String remoteDetail;
+        private final transient String streamDetail;
+
+        private ToolCallFailure(Kind kind, String message, Throwable cause) {
+            this(kind, message, cause, null, null);
+        }
+
+        private ToolCallFailure(Kind kind, String message, Throwable cause, String remoteDetail, String streamDetail) {
+            super(message, cause);
+            this.kind = kind;
+            this.remoteDetail = remoteDetail;
+            this.streamDetail = streamDetail;
+        }
+
+        public Kind getKind() {
+            return kind;
+        }
+
+        /** Returns opt-in operator diagnostics; never include in a chat response. */
+        public String getRemoteDetail() {
+            return remoteDetail;
+        }
+
+        /** Returns opt-in user-facing detail, separate from operator logging. */
+        public String getStreamDetail() {
+            return streamDetail;
+        }
     }
 
     /**
@@ -776,7 +934,8 @@ public class MCPClientService {
      * @return list of registered server names
      */
     public List<String> getRegisteredServers() {
-        return new ArrayList<>(configuredServers.keySet());
+        return configuredServers.values().stream().filter(this::isRegistrationActive)
+                .map(server -> server.getName()).collect(Collectors.toCollection(ArrayList::new));
     }
 
     /**
@@ -786,7 +945,7 @@ public class MCPClientService {
      */
     public Map<String, Boolean> getServerConnectionStatus() {
         Map<String, Boolean> status = new LinkedHashMap<>();
-        List<String> names = new ArrayList<>(configuredServers.keySet());
+        List<String> names = getRegisteredServers();
         names.sort((left, right) -> {
             String leftName = left == null ? "" : left;
             String rightName = right == null ? "" : right;

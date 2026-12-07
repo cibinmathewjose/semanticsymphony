@@ -1,5 +1,7 @@
 package org.symphonykernel;
 
+import java.util.List;
+
 import org.springframework.http.HttpMethod;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -45,6 +47,14 @@ public class RestRequestTemplate {
      */
     @JsonProperty("ResultSelectors")
     public String resultSelectors;
+
+    /** Opts into agent-eligible HTTPS GET with encoded arguments and no caller headers. */
+    @JsonProperty("PublicReadOnly")
+    public boolean publicReadOnly;
+
+    /** Optional top-level fields to keep from a response object or from each object in an array. */
+    @JsonProperty("ResultFields")
+    public List<String> resultFields;
 
     /**
      * Default constructor initializing default values.

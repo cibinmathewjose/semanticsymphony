@@ -2,12 +2,16 @@ package org.symphonykernel.providers;
 
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.symphonykernel.ChatRequest;
@@ -16,11 +20,8 @@ import org.symphonykernel.UserSession;
 import org.symphonykernel.UserSessionStepDetails;
 import org.symphonykernel.core.IUserSessionBase;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.ai.chat.messages.Message;
-import org.springframework.ai.chat.messages.UserMessage;
 
 /**
  * SessionProvider is responsible for managing user sessions and chat histories.
@@ -62,11 +63,16 @@ public class SessionProvider {
      * @return the created user session
      */
     public UserSession createUserSession(ChatRequest request) {
+        return createUserSession(request, request.getConversationId() != null
+                ? request.getConversationId() : UUID.randomUUID().toString());
+    }
+
+    /** Saves a new turn with an explicitly assigned request ID. */
+    public UserSession createUserSession(ChatRequest request, String requestId) {
         UserSession session = new UserSession();
         session.setSessionID(request.getSession());
         session.setUserId(request.getUser());
-        
-        session.setRequestId(request.getConversationId() != null ? request.getConversationId() : UUID.randomUUID().toString());       
+        session.setRequestId(requestId);
         try {
             session.setUserInput(objectMapper.writeValueAsString(new Object() {
                 @SuppressWarnings("unused")
@@ -78,7 +84,7 @@ public class SessionProvider {
                 @SuppressWarnings("unused")
 				public Map<String, String> context = request.getContextInfo();
             }));
-        } catch (Exception e) {
+        } catch (JsonProcessingException e) {
             logger.error("Failed to convert ChatRequest to JSON", e);
             session.setUserInput("{}");
         }
@@ -91,22 +97,68 @@ public class SessionProvider {
      * Retrieves the chat history for the given chat request.
      *
      * @param request the chat request for which history is to be retrieved
-     * @return the chat history containing user and system messages
+    * @return prior owner-scoped messages and the current user query
      */
     public List<Message> getChatHistory(ChatRequest request) {
-        List<UserSession> sessions = userSessionsBase.getSession(request.getSession());
-        List<Message> chatHistory = new ArrayList<>();
-        if (sessions != null && !sessions.isEmpty()) {
-            int start = Math.max(0, sessions.size() - maxHistory);
-            for (UserSession session : sessions.subList(start, sessions.size())) {
-                if (session.getUserInput() != null && session.getBotResponse() != null) {
-                    chatHistory.add(new UserMessage(session.getUserInput()));
-                    chatHistory.add(new AssistantMessage(session.getBotResponse()));
+        List<Message> chatHistory = new ArrayList<>(getPriorChatHistory(request));
+        String query = request.getQuery();
+        if (query != null) {
+            chatHistory.add(new UserMessage(query));
+        }
+        return chatHistory;
+    }
+
+    /** Returns completed prior turns for the same user and session, without request metadata. */
+    public List<Message> getPriorChatHistory(ChatRequest request) {
+        String user = request.getUser();
+        String sessionId = request.getSession();
+        int limit = Math.min(maxHistory, 10);
+        if (user == null || user.isBlank() || sessionId == null || sessionId.isBlank() || limit <= 0) {
+            return List.of();
+        }
+        List<UserSession> sessions = getSessionHistory(sessionId);
+        if (sessions == null) {
+            return List.of();
+        }
+        List<UserSession> completed = sessions.stream()
+                .filter(turn -> turn != null && user.equals(turn.getUserId()) && sessionId.equals(turn.getSessionID()))
+                .filter(turn -> "SUCCESS".equals(turn.getStatus()) && turn.getBotResponse() != null
+                        && !turn.getBotResponse().isBlank())
+                .sorted(Comparator.comparing(turn -> turn.getCreateDt(), Comparator.nullsFirst(Comparator.naturalOrder())))
+                .toList();
+        // An existing request ID can anchor a follow-up to an older turn; a fresh ID does not.
+        int end = completed.size();
+        if (request.getConversationId() != null) {
+            for (int i = 0; i < completed.size(); i++) {
+                if (request.getConversationId().equals(completed.get(i).getRequestId())) {
+                    end = i + 1;
+                    break;
                 }
             }
         }
-        chatHistory.add(new UserMessage(request.getQuery()));
-        return chatHistory;
+        List<Message> history = new ArrayList<>();
+        for (UserSession turn : completed.subList(Math.max(0, end - limit), end)) {
+            String question = getStoredQuery(turn.getUserInput());
+            if (question != null && !question.isBlank()) {
+                history.add(new UserMessage(question));
+            }
+            String answer = turn.getBotResponse();
+            if (answer != null) {
+                history.add(new AssistantMessage(answer));
+            }
+        }
+        return history;
+    }
+
+    private String getStoredQuery(String input) {
+        if (input == null || !input.stripLeading().startsWith("{")) {
+            return input;
+        }
+        try {
+            return objectMapper.readTree(input).path("query").textValue();
+        } catch (JsonProcessingException ex) {
+            return null;
+        }
     }
 
     /**

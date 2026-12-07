@@ -45,7 +45,7 @@ public class FileContentProvider {
 	/** Map of prompt key to file path. */
 	private Map<String, String> promptPathsMap = new HashMap<>();
 	/** Map of prompt key to loaded content. */
-	protected Map<String, String> promptsContentMap = new HashMap<>();
+	protected volatile Map<String, String> promptsContentMap = new HashMap<>();
 
 	/** Prompt key for matching knowledge. */
 	protected static final String MATCH_KNOWLEDGE_PROMPT = "matchKnowledgePrompt";
@@ -84,6 +84,11 @@ public class FileContentProvider {
 	/** @return the prompts content map */
 	public Map<String, String> getPromptsContentMap() {
 	    return promptsContentMap;
+	}
+
+	/** Returns the content registered under this exact key, or null if absent. */
+	public String findNamedContent(String key) {
+	    return promptsContentMap.get(key);
 	}
 
 	/** @param promptsContentMap the prompts content map to set */

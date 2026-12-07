@@ -25,6 +25,28 @@ public class MCPClientProperties {
     private Duration requestTimeout = Duration.ofSeconds(20);
     private Duration initializationTimeout = Duration.ofSeconds(20);
     private int maxToolDiscoveryPages = 10;
+    private boolean logToolErrorDetails;
+    private boolean streamToolErrorDetails;
+
+    /** @return whether agentic streams may include remote tool error details */
+    public boolean isStreamToolErrorDetails() {
+        return streamToolErrorDetails;
+    }
+
+    /** @param enabled whether to include remote tool error details in agentic streams */
+    public void setStreamToolErrorDetails(boolean enabled) {
+        streamToolErrorDetails = enabled;
+    }
+
+    /** @return whether to log potentially sensitive remote tool error details */
+    public boolean isLogToolErrorDetails() {
+        return logToolErrorDetails;
+    }
+
+    /** @param enabled whether to log remote tool error details */
+    public void setLogToolErrorDetails(boolean enabled) {
+        logToolErrorDetails = enabled;
+    }
 
     /** @return deadline for each MCP request */
     public Duration getRequestTimeout() {
@@ -78,6 +100,8 @@ public class MCPClientProperties {
 
     /** Describes an external MCP server endpoint. */
     public static class ServerConfig {
+        // Set only on registrations loaded from Knowledge, not from host properties.
+        String knowledgeSource;
         private String name;
         private String url;
         private boolean enabled = true;
@@ -86,6 +110,7 @@ public class MCPClientProperties {
         private String authType;
         private String authHeaderName;
         private String authKeyRef;
+        private String skillName;
         private String authKey;
         private String authQueryParamName;
 
@@ -167,6 +192,16 @@ public class MCPClientProperties {
         /** @param authKeyRef key reference used to resolve secrets from env/properties */
         public void setAuthKeyRef(String authKeyRef) {
             this.authKeyRef = authKeyRef;
+        }
+
+        /** @return optional skill identifier used for conventional credential lookup */
+        public String getSkillName() {
+            return skillName;
+        }
+
+        /** @param skillName trusted skill identifier used as a fallback after the MCP server name */
+        public void setSkillName(String skillName) {
+            this.skillName = skillName;
         }
 
         /** @return inline auth key (for local/dev only) */

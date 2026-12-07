@@ -25,6 +25,11 @@ public interface HumanInLoopStateStore {
         putPending(requestId, sessionId, question, future);
     }
 
+    /** Registers an agent pause; the input or checkpoint store must bind it to a unique generation. */
+    default void putAgenticPending(WorkflowCheckpoint checkpoint, String sessionId, String user) {
+        putPending(checkpoint.getRequestId(), sessionId, user, checkpoint.getAgenticState().question(), null);
+    }
+
     /**
      * Submits input for a pending request.
      *
@@ -73,6 +78,10 @@ public interface HumanInLoopStateStore {
 
     /** Claims the answer for a saved checkpoint, optionally supplying it directly. */
     default String claimAnswer(WorkflowCheckpoint checkpoint, String answer) {
+        // Agent replies must come from the owner-scoped chat route and be claimed atomically.
+        if (checkpoint.getAgenticState() != null) {
+            return null;
+        }
         String id = checkpoint.getRequestId();
         if (answer != null && !answer.isBlank() && !submitInput(id, answer)) {
             return null;

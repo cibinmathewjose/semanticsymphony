@@ -19,11 +19,11 @@ import org.symphonykernel.FlowItem;
 import org.symphonykernel.FlowJson;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.ai.KnowledgeExecuterFactory;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.IPluginLoader;
 import org.symphonykernel.core.IStep;
-import org.symphonykernel.core.IknowledgeBase;
 import org.symphonykernel.transformer.JsonTransformer;
 import org.symphonykernel.transformer.PlatformHelper;
 import org.symphonykernel.transformer.TemplateResolver;
@@ -46,10 +46,7 @@ import reactor.core.scheduler.Schedulers;
 public class Symphony extends BaseStep {
 
     private static final Logger logger = LoggerFactory.getLogger(Symphony.class);
-    @Autowired
-    IknowledgeBase knowledgeBase;
 
-    
     @Autowired
     IPluginLoader pluginLoader;
     
@@ -168,9 +165,10 @@ public class Symphony extends BaseStep {
         }
         for (FlowItem item : flow.Flow) {
             if (flow.Result.equalsIgnoreCase(item.getKey())) {
-                Knowledge knowledge = knowledgeBase.GetByName(item.getName());
+                Knowledge knowledge = findFlowKnowledge(item.getName());
                 if (knowledge != null && (knowledge.getType() == org.symphonykernel.QueryType.MCP
-                        || knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
+                    || knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP
+                    || knowledge.getType() == org.symphonykernel.QueryType.AGENTIC)) {
                     return null;
                 }
             }
@@ -211,7 +209,7 @@ public class Symphony extends BaseStep {
     }
 
     private boolean isHumanInputItem(FlowItem item) {
-        Knowledge knowledge = knowledgeBase.GetByName(item.getName());
+        Knowledge knowledge = findFlowKnowledge(item.getName());
         return knowledge != null && knowledge.getType() == org.symphonykernel.QueryType.HUMANLOOP;
     }
 
@@ -220,7 +218,7 @@ public class Symphony extends BaseStep {
 
         return Flux.defer(() -> {
             // 1. Start with the status message
-            return Flux.just(streamStatus(ctx, "flow_item", knowledgeBase.getKnowledgeDescriptions(itemName) +"("+itemName +")", sequence.incrementAndGet()))
+            return Flux.just(streamStatus(ctx, "flow_item", knowledgeBase.getKnowledgeDescriptions(itemName) != null ? knowledgeBase.getKnowledgeDescriptions(itemName) : itemName, sequence.incrementAndGet()))
                 .concatWith(
                     // 2. Perform work and directly emit COMPLETED as the Mono's value
                     Mono.fromCallable(() -> {
@@ -257,16 +255,17 @@ public class Symphony extends BaseStep {
             return null;
         }
         
-        Knowledge kb = knowledgeBase.GetByName(item.getName());
+        Knowledge kb = findFlowKnowledge(item.getName());
         if (kb == null) {
-            return null;
+            throw new IllegalStateException("Configured flow step is unavailable: " + item.getName());
         }
         logger.info("Executing Symphony: {} with Payload: {}", item.getName(), item.getPayload());
         
         JsonNode resolverPayload = resolvePayload(item, resolvedValues);
-        if (item.getPayload() == null && (kb.getType() == org.symphonykernel.QueryType.MCP
-                || kb.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
-            resolverPayload = objectMapper.createObjectNode();
+        boolean agentic = kb.getType() == org.symphonykernel.QueryType.AGENTIC;
+        if (item.getPayload() == null && (agentic || kb.getType() == org.symphonykernel.QueryType.MCP
+            || kb.getType() == org.symphonykernel.QueryType.HUMANLOOP)) {
+            resolverPayload = agentic ? resolvedValues.get("input") : objectMapper.createObjectNode();
         }
         if (resolverPayload != null) {
             ExecutionContext itemContext = new ExecutionContext(ctx);
@@ -284,7 +283,9 @@ public class Symphony extends BaseStep {
                 throw new IllegalStateException("Could not save the pending approval");
             }
             addResultMap(resolvedValues, item, result);
-            processPrompt(item.getKey().toLowerCase(), resolvedValues, item.SystemPrompt);
+            if (!agentic) {
+                processPrompt(item.getKey().toLowerCase(), resolvedValues, item.SystemPrompt);
+            }
         }
         return null;
     }
@@ -428,6 +429,9 @@ public class Symphony extends BaseStep {
             String result = null;
             if ((systemPrompt.indexOf(JsonTransformer.JSON) >= 0 || systemPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0) &&
                 (userPrompt.indexOf(JsonTransformer.JSON) >= 0 || userPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0)) {
+                if (parsed.AdaptiveCardPrompt == null || parsed.AdaptiveCardPrompt.isBlank()) {
+                    systemPrompt = AnswerFormat.withMarkdownDefault(systemPrompt);
+                }
                 if (_symphony.getTools() != null && _symphony.getTools().length() > 0) {
                     result = azureOpenAIHelper.execute(new LLMRequest(systemPrompt, userPrompt, loadTools(_symphony.getTools()), ctx.getModelName(),true));
                 } else {
@@ -465,6 +469,9 @@ public class Symphony extends BaseStep {
            
             if ((systemPrompt.indexOf(JsonTransformer.JSON) >= 0 || systemPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0) &&
                 (userPrompt.indexOf(JsonTransformer.JSON) >= 0 || userPrompt.indexOf(TemplateResolver.NO_DATA_FOUND) < 0)) {
+                if (parsed.AdaptiveCardPrompt == null || parsed.AdaptiveCardPrompt.isBlank()) {
+                    systemPrompt = AnswerFormat.withMarkdownDefault(systemPrompt);
+                }
                 Flux<String> generatingMsg = Flux.just(streamStatus(ctx, "final_response", "Generating output...", sequence.incrementAndGet()));
                 if (_symphony.getTools() != null && _symphony.getTools().length() > 0) {
                     return generatingMsg.concatWith(
@@ -497,7 +504,7 @@ public class Symphony extends BaseStep {
                 }
             }
             if (resultItem != null) {
-                Knowledge kb = knowledgeBase.GetByName(resultItem.getName());
+                Knowledge kb = findFlowKnowledge(resultItem.getName());
                 if (kb != null) {
                     JsonNode resolverPayload = resolvePayload(resultItem, resolvedValues);
                     if (resolverPayload != null) {

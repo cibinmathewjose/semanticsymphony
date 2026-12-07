@@ -16,6 +16,7 @@ import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.core.IAIClient;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -122,7 +123,7 @@ public class DocumentStep extends BaseStep {
             throw new IllegalArgumentException("Document exceeds the extracted text limit.");
         }
         if (evidence.length() <= size) {
-            return new LLMRequest(system, withEvidence(question, evidence), null, model);
+            return new LLMRequest(AnswerFormat.withMarkdownDefault(system), withEvidence(question, evidence), null, model);
         }
         var summaries = new StringBuilder();
         int count = 0;
@@ -150,7 +151,7 @@ public class DocumentStep extends BaseStep {
                 start--;
             }
         }
-        return summaries.toString().isBlank() ? null : new LLMRequest(system,
+        return summaries.toString().isBlank() ? null : new LLMRequest(AnswerFormat.withMarkdownDefault(system),
                 withEvidence(question, summaries.toString()), null, model);
     }
 

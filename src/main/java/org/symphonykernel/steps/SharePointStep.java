@@ -20,6 +20,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.SharePointTokenProvider;
 
@@ -60,7 +61,7 @@ public class SharePointStep extends BaseStep {
             Return only JSON: {"answer":"text with inline citations","sourceIds":[1]}.
             Use only IDs present in the input, and list exactly the IDs cited in the answer.
             If the excerpts do not support an answer, return {"answer":"","sourceIds":[]}.
-            """;
+            """ + AnswerFormat.markdownAnswerField("answer");
 
     private final WebClient graph;
     private final ObjectProvider<SharePointTokenProvider> tokens;

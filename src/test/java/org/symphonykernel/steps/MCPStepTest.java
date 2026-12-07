@@ -9,13 +9,12 @@ import org.junit.jupiter.api.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.startsWith;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.symphonykernel.ChatRequest;
 import org.symphonykernel.ExecutionContext;
@@ -142,7 +141,7 @@ class MCPStepTest {
     }
 
     @Test
-    void relatedFollowupRediscoversToolsWithoutNamingAServer() {
+    void relatedFollowupDoesNotRediscoverOrCallMcpTools() {
         var graph = new KnowledgeGraphBuilder();
         var sessions = mock(SessionProvider.class);
         var factory = mock(KnowledgeExecuterFactory.class);
@@ -156,8 +155,6 @@ class MCPStepTest {
         ReflectionTestUtils.setField(graph, "knowledgeExecuterFactory", factory);
         ReflectionTestUtils.setField(graph, "humanInLoopStateStore", mock(HumanInLoopStateStore.class));
         ReflectionTestUtils.setField(graph, "openAI", model);
-        ReflectionTestUtils.setField(graph, "mcpClientService", mcp);
-        ReflectionTestUtils.setField(graph, "mcpChatFallback", true);
 
         var previous = new UserSession();
         previous.setRequestId("previous");
@@ -171,30 +168,20 @@ class MCPStepTest {
         request.setUser("operator");
         request.setSession("session-1");
         request.setConversationId("previous");
-        request.setQuery("P17, please");
+        request.setQuery("What did you ask me to specify?");
         when(sessions.getRequest("previous")).thenReturn(previous);
-        when(sessions.createUserSession(request)).thenReturn(current);
-        when(sessions.getChatHistory(request)).thenReturn(List.of(new UserMessage("Find the product name")));
-        when(factory.getExecuter(any())).thenReturn(step);
-        when(knowledgeBase.getActiveKnowledgeDescriptions()).thenReturn(Map.of());
-        when(prompts.prepareMatchKnowledgePrompt(anyString(), eq(request.getQuery()), anyString()))
-            .thenReturn("registered knowledge match prompt");
-        when(model.evaluatePrompt("registered knowledge match prompt")).thenReturn("NONE");
-        when(model.evaluatePrompt(startsWith("Decide whether the user message"))).thenReturn("FOLLOWUP");
-        when(mcp.getRegisteredServers()).thenReturn(List.of(INVENTORY));
-        when(mcp.callTool(INVENTORY + "/get_product", Map.of("id", "P17"))).thenReturn("Night Cream");
+        when(sessions.createUserSession(eq(request), anyString())).thenReturn(current);
+        when(sessions.getPriorChatHistory(request)).thenReturn(List.of(new AssistantMessage("Which product should I look up?")));
         when(model.execute(any())).thenAnswer(call -> {
             LLMRequest llmRequest = call.getArgument(0);
-            assertThat(llmRequest.getUserPrompt()).contains("P17, please", "Find the product name");
-            return llmRequest.getSystemMessage().contains("as evidence") ? "P17 is Night Cream."
-                    : "{\"tool\":\"get_product\",\"arguments\":{\"id\":\"P17\"}}";
+                assertThat(llmRequest.getUserPrompt()).contains("What did you ask me to specify?", "Which product should I look up?");
+                assertThat(llmRequest.getTools()).isNull();
+                return llmRequest.getSystemMessage().startsWith("Classify") ? "FOLLOWUP"
+                    : "{\"answer\":\"I asked which product to look up.\"}";
         });
 
-        assertThat(graph.process(request).getMessage()).contains("Night Cream");
-    var routing = inOrder(model);
-    routing.verify(model).evaluatePrompt("registered knowledge match prompt");
-    routing.verify(model).evaluatePrompt(startsWith("Decide whether the user message"));
-        verify(mcp).callTool(INVENTORY + "/get_product", Map.of("id", "P17"));
+        assertThat(graph.process(request).getMessage()).isEqualTo("I asked which product to look up.");
+        verifyNoInteractions(knowledgeBase, prompts, factory, mcp);
     }
 
     private static ExecutionContext context(String query) {

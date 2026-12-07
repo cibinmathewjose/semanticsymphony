@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 class DatabaseQueryProgressTest {
     private static final String QUERY = "SELECT id\nFROM inventory";
     private final DatabaseStep step = new DatabaseStep();
@@ -32,5 +34,16 @@ class DatabaseQueryProgressTest {
         assertThatThrownBy(() -> step.reportExecutingQuery("DELETE FROM inventory", messages::add))
                 .isInstanceOf(SecurityException.class);
         assertThat(messages).isEmpty();
+    }
+
+    @Test
+    void formatsDatabaseRowsAsMarkdownWithoutChangingData() {
+        var rows = new ObjectMapper().createArrayNode();
+        rows.addObject().put("product_name", "A | B\n<sample>").putObject("details").put("stock", 12);
+        String original = rows.toString();
+
+        assertThat(DatabaseStep.jsonArrayToMarkdownTable(rows)).isEqualTo(
+                "| product\\_name | details |\n| --- | --- |\n| A \\| B &lt;sample&gt; | {\"stock\":12} |\n");
+        assertThat(rows.toString()).isEqualTo(original);
     }
 }

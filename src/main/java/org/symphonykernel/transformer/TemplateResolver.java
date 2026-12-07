@@ -78,7 +78,6 @@ public class TemplateResolver {
                     envValue = NO_DATA_FOUND;
                 }
                 matcher.appendReplacement(result, Matcher.quoteReplacement(envValue));
-                logger.info("Resolved environment variable: {} with value: {}", envVar, envValue);
             }
             else
             {

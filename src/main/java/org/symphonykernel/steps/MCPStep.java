@@ -14,6 +14,7 @@ import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.LLMRequest;
+import org.symphonykernel.ai.AnswerFormat;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.mcp.MCPClientService;
 import org.symphonykernel.mcp.MCPToolDescriptor;
@@ -91,7 +92,7 @@ public class MCPStep extends BaseStep {
         }
         Knowledge knowledge = context.getKnowledge();
         if (knowledge == null) {
-            knowledge = knowledgeBase.GetByName(context.getName());
+            knowledge = findNamedKnowledge(context);
             context.setKnowledge(knowledge);
         }
         if (knowledge != null && context.getConvert() && knowledge.getParams() != null && !knowledge.getParams().isBlank()) {
@@ -274,7 +275,8 @@ public class MCPStep extends BaseStep {
                     question.remove("tools");
                     question.put("tool", tool.getName());
                     question.put("result", result);
-                    String summary = aiClient.execute(new LLMRequest(RESULT_PROMPT, question.toString(), null, model));
+                        String summary = aiClient.execute(new LLMRequest(AnswerFormat.withMarkdownDefault(RESULT_PROMPT),
+                            question.toString(), null, model));
                     if (summary != null && !summary.isBlank()) {
                         return chatMessage("SUCCESS", summary);
                     }
