@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +41,9 @@ public class MCPToolRegistry {
 
     /** Internal registry mapping tool names to descriptors. */
     private final ConcurrentHashMap<String, MCPToolDescriptor> toolRegistry = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ExternalTool> externalTools = new ConcurrentHashMap<>();
+
+    private record ExternalTool(MCPToolDescriptor descriptor, BooleanSupplier available) { }
 
     /** Initializes the tool registry on application startup. */
     @PostConstruct
@@ -52,14 +56,8 @@ public class MCPToolRegistry {
      */
     public void refreshRegistry() {
         toolRegistry.clear();
-        Map<String, String> descriptions;
-        try {
-            descriptions = knowledgeBase.getActiveKnowledgeDescriptions();
-        } catch (RuntimeException e) {
-            logger.warn("Skipping MCP tool discovery because the Knowledge catalog is unavailable: {}", e.getMessage());
-            return;
-        }
-        if (descriptions == null || descriptions.isEmpty()) {
+        Map<String, String> descriptions = activeDescriptions();
+        if (descriptions.isEmpty()) {
             logger.warn("No knowledge descriptions found for MCP tool registry");
             return;
         }
@@ -80,13 +78,23 @@ public class MCPToolRegistry {
         logger.info("MCP Tool Registry initialized with {} tools", toolRegistry.size());
     }
 
+    private Map<String, String> activeDescriptions() {
+        try {
+            Map<String, String> descriptions = knowledgeBase.getActiveKnowledgeDescriptions();
+            return descriptions == null ? Map.of() : descriptions;
+        } catch (RuntimeException e) {
+            logger.warn("Skipping MCP tool discovery because the Knowledge catalog is unavailable: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
     /**
      * Returns all registered tool descriptors.
      *
      * @return list of all tool descriptors
      */
     public List<MCPToolDescriptor> listTools() {
-        return new ArrayList<>(toolRegistry.values());
+        return new ArrayList<>(getRegistry().values());
     }
 
     /**
@@ -96,7 +104,22 @@ public class MCPToolRegistry {
      * @return the tool descriptor, or null if not found
      */
     public MCPToolDescriptor getTool(String name) {
+        ExternalTool external = externalTools.get(name);
+        if (external != null && external.available().getAsBoolean()) {
+            return external.descriptor();
+        }
+        if (knowledgeBase.requiresLiveStatusChecks()) {
+            Knowledge kb = knowledgeBase.GetByName(name);
+            MCPToolDescriptor cached = toolRegistry.get(name);
+            return kb == null ? null : buildToolDescriptor(kb, cached == null ? kb.getDesc() : cached.getDescription());
+        }
         return toolRegistry.get(name);
+    }
+
+    /** Resolves a step-only entry after an exact configured grant has been established. */
+    public MCPToolDescriptor getStepOnlyTool(String name) {
+        Knowledge kb = knowledgeBase.getStepOnlyByName(name);
+        return kb == null ? null : buildToolDescriptor(kb, kb.getDesc());
     }
 
     /**
@@ -105,7 +128,27 @@ public class MCPToolRegistry {
      * @return unmodifiable map of tool names to descriptors
      */
     public Map<String, MCPToolDescriptor> getRegistry() {
-        return Collections.unmodifiableMap(toolRegistry);
+        Map<String, MCPToolDescriptor> available = new HashMap<>();
+        if (knowledgeBase.requiresLiveStatusChecks()) {
+            Map<String, String> active = activeDescriptions();
+            toolRegistry.keySet().removeIf(name -> !active.containsKey(name));
+            active.forEach((name, description) -> {
+                MCPToolDescriptor descriptor = toolRegistry.computeIfAbsent(name, key -> {
+                    Knowledge kb = knowledgeBase.GetByName(key);
+                    return kb == null ? null : buildToolDescriptor(kb, description);
+                });
+                if (descriptor != null) available.put(name, descriptor);
+            });
+        } else {
+            available.putAll(toolRegistry);
+        }
+        Map<BooleanSupplier, Boolean> serverAvailability = new HashMap<>();
+        externalTools.forEach((name, external) -> {
+            if (serverAvailability.computeIfAbsent(external.available(), check -> check.getAsBoolean())) {
+                available.put(name, external.descriptor());
+            }
+        });
+        return Collections.unmodifiableMap(available);
     }
 
     /**
@@ -114,8 +157,16 @@ public class MCPToolRegistry {
      * @param descriptor the tool descriptor to register
      */
     public void registerExternalTool(MCPToolDescriptor descriptor) {
-        toolRegistry.put(descriptor.getName(), descriptor);
+        registerExternalTool(descriptor, () -> true);
+    }
+
+    void registerExternalTool(MCPToolDescriptor descriptor, BooleanSupplier available) {
+        externalTools.put(descriptor.getName(), new ExternalTool(descriptor, available));
         logger.info("Registered external MCP tool: {}", descriptor.getName());
+    }
+
+    void clearExternalTools() {
+        externalTools.clear();
     }
 
     private MCPToolDescriptor buildToolDescriptor(Knowledge kb, String description) {

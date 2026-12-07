@@ -15,12 +15,22 @@ import org.symphonykernel.KnowledgeDescription;
 public interface IknowledgeBase extends IDelta<KnowledgeDescription> {
 
     /**
-     * Retrieves a knowledge entity by its name.
+    * Retrieves a knowledge entity eligible for general routing and discovery.
      *
      * @param name the name of the knowledge entity to retrieve
      * @return the knowledge entity
      */
     Knowledge GetByName(String name);    
+
+    /** Retrieves a step-only entry; callers must already have an exact configured grant. */
+    default Knowledge getStepOnlyByName(String name) {
+        return null;
+    }
+
+    /** Whether cached catalogs must check the currently active names before exposing entries. */
+    default boolean requiresLiveStatusChecks() {
+        return false;
+    }
 
     /**
      * Retrieves the view definition by its name.

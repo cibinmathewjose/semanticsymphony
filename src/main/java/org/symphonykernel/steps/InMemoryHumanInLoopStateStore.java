@@ -1,5 +1,6 @@
 package org.symphonykernel.steps;
 
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -18,6 +19,7 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     private final ConcurrentHashMap<String, CompletableFuture<String>> pendingInputs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> submittedInputs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> pendingQuestions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> agentGenerations = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> pendingCreatedAt = new ConcurrentHashMap<>();
     private record SessionOwner(String session, String user) { }
 
@@ -51,6 +53,15 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
             pendingRequestToSession.put(requestId, owner);
             pendingSessionToRequest.put(owner, requestId);
         }
+    }
+
+    @Override
+    public synchronized void putAgenticPending(WorkflowCheckpoint checkpoint, String sessionId, String user) {
+        String id = checkpoint.getRequestId();
+        putPending(id, sessionId, user, checkpoint.getAgenticState().question(), null);
+        String generation = UUID.randomUUID().toString();
+        agentGenerations.put(id, generation);
+        checkpoint.setGeneration(generation);
     }
 
     @Override
@@ -122,6 +133,11 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
     public synchronized String claimAnswer(WorkflowCheckpoint checkpoint, String answer) {
         String id = checkpoint.getRequestId();
         if (!isAwaitingInput(id)) return null;
+        String generation = agentGenerations.get(id);
+        if (checkpoint.getAgenticState() != null ? generation == null || !generation.equals(checkpoint.getGeneration())
+            : generation != null) {
+            return null;
+        }
         String selected = checkpoint.getAgenticState() != null
                 ? (AgenticCheckpoint.validAnswer(answer) ? answer : null)
                 : (answer == null || answer.isBlank() ? consumeSubmittedInput(id) : answer);
@@ -134,6 +150,7 @@ public class InMemoryHumanInLoopStateStore implements HumanInLoopStateStore {
         pendingInputs.remove(requestId);
         submittedInputs.remove(requestId);
         pendingQuestions.remove(requestId);
+        agentGenerations.remove(requestId);
         pendingCreatedAt.remove(requestId);
         SessionOwner owner = pendingRequestToSession.remove(requestId);
         if (owner != null) {

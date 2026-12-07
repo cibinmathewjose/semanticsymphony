@@ -92,7 +92,7 @@ public class MCPStep extends BaseStep {
         }
         Knowledge knowledge = context.getKnowledge();
         if (knowledge == null) {
-            knowledge = knowledgeBase.GetByName(context.getName());
+            knowledge = findNamedKnowledge(context);
             context.setKnowledge(knowledge);
         }
         if (knowledge != null && context.getConvert() && knowledge.getParams() != null && !knowledge.getParams().isBlank()) {

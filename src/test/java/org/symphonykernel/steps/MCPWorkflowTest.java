@@ -11,7 +11,8 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.symphonykernel.ChatRequest;
 import org.symphonykernel.ExecutionContext;
@@ -29,8 +30,9 @@ import org.symphonykernel.transformer.TemplateResolver;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 class MCPWorkflowTest {
-    @Test
-    void streamedWorkflowUsesNativeToolDataAndResumesFromChatWithoutReplayingLookup() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void streamedWorkflowUsesNativeToolDataAndResumesFromChatWithoutReplayingLookup(boolean stepOnly) {
         var mapper = new ObjectMapper();
         var registry = mock(IknowledgeBase.class);
         var factory = mock(KnowledgeExecuterFactory.class);
@@ -52,8 +54,13 @@ class MCPWorkflowTest {
                    {"Name":"post-approval","Key":"checked","Payload":"stock,approval","Order":3}
                 ],"Result":"checked"}
                 """);
-        for (Knowledge knowledge : new Knowledge[] {lookup, approval, next, workflow}) {
-            when(registry.GetByName(knowledge.getName())).thenReturn(knowledge);
+        when(registry.GetByName(workflow.getName())).thenReturn(workflow);
+        for (Knowledge knowledge : new Knowledge[] {lookup, approval, next}) {
+            if (stepOnly) {
+                when(registry.getStepOnlyByName(knowledge.getName())).thenReturn(knowledge);
+            } else {
+                when(registry.GetByName(knowledge.getName())).thenReturn(knowledge);
+            }
         }
         when(mcp.callTool("warehouse/stock", Map.of("sku", "P17"))).thenReturn("{\"quantity\":7}");
         when(mcp.callTool("warehouse/check", Map.of("quantity", 7, "approval", "Continue")))

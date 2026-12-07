@@ -99,6 +99,29 @@ class DefaultKnowledgeRoutingTest {
     }
 
     @Test
+    void liveCatalogDropsDisabledNamesBeforeTheRoutingCacheExpires() {
+        var known = new Knowledge();
+        known.setName("known");
+        when(repository.requiresLiveStatusChecks()).thenReturn(true);
+        when(repository.GetByName("known")).thenReturn(known);
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("known");
+        assertThat(route()).isSameAs(known);
+
+        when(repository.getActiveKnowledgeDescriptions()).thenReturn(Map.of("other", "active"));
+        when(prompts.prepareMatchKnowledgePrompt("{\"other\":\"active\"}", "question", "{}"))
+                .thenReturn("updated intent prompt");
+        when(ai.evaluatePrompt("updated intent prompt")).thenReturn("known");
+        assertThat(route().getName()).isEqualTo("dynamic-agentic");
+        verify(repository, times(1)).GetByName("known");
+
+        when(repository.GetByName("known")).thenReturn(null);
+        var explicit = new ExecutionContext();
+        explicit.setUsersQuery("Key: known");
+        assertThatThrownBy(() -> graph.identifyIntent(explicit)).hasMessage("No matching knowledge found");
+        verify(ai, times(1)).evaluatePrompt("updated intent prompt");
+    }
+
+    @Test
     void dynamicAgentIsLastFallbackAndRequiresAutonomy() {
         config.setDefaultKnowledge(List.of());
         when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");

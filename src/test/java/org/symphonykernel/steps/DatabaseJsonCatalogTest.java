@@ -21,7 +21,6 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 
 import javax.sql.DataSource;
@@ -42,7 +41,6 @@ import org.symphonykernel.LLMRequest;
 import org.symphonykernel.core.IAIClient;
 import org.symphonykernel.core.ISqlFailureLearningProvider;
 import org.symphonykernel.core.ISqlFailureLearningProvider.FriendlyName;
-import org.symphonykernel.providers.FileContentProvider;
 import org.symphonykernel.steps.db.JsonSqlCatalog;
 import org.symphonykernel.transformer.TemplateResolver;
 
@@ -57,8 +55,8 @@ class DatabaseJsonCatalogTest {
             "views":{"ORDER_TOTALS":{"columns":{"number":["TOTAL"]}}}}}}
             """;
     private static final String SELECT = "SELECT id FROM SALES.ORDERS";
+    private static final String CONFIG = "{\"dbMetadata\":" + CATALOG + "}";
     private final ObjectMapper mapper = new ObjectMapper();
-    private final FileContentProvider prompts = new FileContentProvider();
     private final IAIClient ai = mock(IAIClient.class);
     private final DataSource dataSource = mock(DataSource.class);
     private final Connection connection = mock(Connection.class);
@@ -70,11 +68,9 @@ class DatabaseJsonCatalogTest {
     @BeforeEach
     void setUp() throws SQLException {
         ReflectionTestUtils.setField(step, "objectMapper", mapper);
-        ReflectionTestUtils.setField(step, "promptProvider", prompts);
         ReflectionTestUtils.setField(step, "aiClient", ai);
         ReflectionTestUtils.setField(step, "dataSource", dataSource);
         when(dataSource.getConnection()).thenReturn(connection);
-        prompts.getPromptsContentMap().put("CATALOG", CATALOG);
     }
 
     @Test
@@ -85,14 +81,14 @@ class DatabaseJsonCatalogTest {
         stubResult(corrected);
         when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, corrected);
 
-        assertThat(step.getResponse(request("{\"dbMetadataKey\":\"CATALOG\"}")).getStatusCode()).isNull();
+        assertThat(step.getResponse(request(CONFIG)).getStatusCode()).isNull();
         assertThat(output.getAll()).contains("sql=" + SELECT, "sql=" + corrected,
                 "sqlState=42000 vendorCode=904 error=test JDBC error", "rowsReturned=1")
                 .doesNotContain("Database query result preview");
 
         ReflectionTestUtils.setField(step, "logResultPreview", true);
         stubResult(corrected);
-        assertThat(step.getResponse(request("{\"dbMetadataKey\":\"CATALOG\"}")).getStatusCode()).isNull();
+        assertThat(step.getResponse(request(CONFIG)).getStatusCode()).isNull();
         assertThat(output.getAll()).contains("Database query result preview:", "rows=[{\"ID\":\"42\"}]");
     }
 
@@ -102,7 +98,7 @@ class DatabaseJsonCatalogTest {
         ReflectionTestUtils.setField(resolver, "environment",
             new MockEnvironment().withProperty("RDS_BASE_URL", "https://example.test/"));
         ReflectionTestUtils.setField(step, "templateResolver", resolver);
-        var ctx = request("{\"dbMetadataKey\":\"CATALOG\"}");
+        var ctx = request(CONFIG);
         ctx.getKnowledge().setSystemPrompt("Use {{$env.RDS_BASE_URL}}rds/formula/{frm_id}");
         String corrected = SELECT + " ORDER BY id";
         when(connection.prepareStatement(SELECT)).thenThrow(new SQLException("test JDBC error"));
@@ -126,8 +122,8 @@ class DatabaseJsonCatalogTest {
         });
 
         var response = step.getResponse(request("""
-                {"dbMetadataKey":"CATALOG","tables":["ORDERS"],"maxRows":15}
-                """));
+                {"dbMetadata":%s,"tables":["ORDERS"],"maxRows":15}
+                """.formatted(CATALOG)));
 
         assertThat(response.getData().get(0).path("ID").asText()).isEqualTo("42");
         verify(connection).setReadOnly(true);
@@ -140,8 +136,61 @@ class DatabaseJsonCatalogTest {
     }
 
     @Test
+        void compilesChangedCatalogValuesInsteadOfReusingStaleContext() throws SQLException {
+        stubResult(SELECT);
+        when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT);
+
+        assertThat(step.getResponse(request(CONFIG)).getStatusCode()).isNull();
+        stubResult(SELECT);
+        assertThat(step.getResponse(request(CONFIG.replace("Customer purchases", "Updated purchases")))
+            .getStatusCode()).isNull();
+
+        var requests = ArgumentCaptor.forClass(LLMRequest.class);
+        verify(ai, times(2)).execute(requests.capture());
+        assertThat(requests.getAllValues().get(0).getSystemMessage()).contains("Customer purchases");
+        assertThat(requests.getAllValues().get(1).getSystemMessage()).contains("Updated purchases")
+            .doesNotContain("Customer purchases");
+        }
+
+        @Test
+    void acceptsMarkerCharactersInsideSqlLiteralsAndComments() throws SQLException {
+        String executable = "SELECT id, 'O''Brien:US?' AS note FROM SALES.ORDERS /* :ignore ? */";
+        stubResult(executable);
+        when(ai.execute(any(LLMRequest.class))).thenReturn(executable);
+
+        assertThat(step.getResponse(request(CONFIG)).getData()).hasSize(1);
+        verify(connection).prepareStatement(executable);
+    }
+
+    @Test
+    void revisesUnfilledParametersWithContextBeforeOpeningJdbc() throws SQLException {
+        String named = SELECT + " WHERE id = :frm_id";
+        String positional = SELECT + " WHERE id = ?";
+        String executable = SELECT + " WHERE id = 2559364";
+        stubResult(executable);
+        when(ai.execute(any(LLMRequest.class))).thenAnswer(call -> {
+            LLMRequest prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage()).contains("ready to execute as-is", "Never output bind markers");
+            assertThat(prompt.getUserPrompt()).contains("frm_id = 2559364");
+            verifyNoInteractions(dataSource);
+            String text = prompt.getUserPrompt();
+            if (text.contains("Failed SQL:")) {
+                assertThat(text).contains("unfilled parameters");
+                return text.contains(positional) ? executable : positional;
+            }
+            return named;
+        });
+        var ctx = request(CONFIG);
+        ctx.setVariables(mapper.createObjectNode().put("frm_id", "2559364"));
+
+        assertThat(step.getResponse(ctx).getData().get(0).path("ID").asText()).isEqualTo("42");
+        verify(ai, times(3)).execute(any(LLMRequest.class));
+        verify(dataSource).getConnection();
+        verify(connection).prepareStatement(executable);
+    }
+
+    @Test
     void retriesUsingJsonOnlyAndDoesNotPrepareRejectedSql() throws SQLException {
-        prompts.getPromptsContentMap().put("INVALID", "not JSON");
         String outOfScope = "SELECT name FROM SYS.ALL_TABLES";
         String corrected = SELECT + " ORDER BY id";
         when(connection.getMetaData()).thenThrow(new AssertionError("Unexpected database introspection"));
@@ -150,9 +199,9 @@ class DatabaseJsonCatalogTest {
         when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, outOfScope, corrected);
 
         var response = step.getResponse(request("""
-                {"dbMetadataKey":"CATALOG","schemas":["SALES"],
-                 "cannedQueriesKey":"ABSENT","nlsMappingsKey":"INVALID"}
-                """));
+                {"dbMetadata":%s,"schemas":["SALES"],
+                 "cannedQueries":"{NO_DATA_FOUND}","nlsMappings":"not JSON"}
+                """.formatted(CATALOG)));
 
         assertThat(response.getData().get(0).path("ID").asText()).isEqualTo("42");
         verify(connection, never()).prepareStatement(outOfScope);
@@ -166,8 +215,8 @@ class DatabaseJsonCatalogTest {
         when(ai.execute(any(LLMRequest.class))).thenReturn("SELECT id FROM SALES.SECRET_LIST");
 
         var response = step.getResponse(request("""
-                {"dbMetadataKey":"CATALOG","tables":["ORDERS"],"continueOnCatalogValidationFailure":%s}
-                """.formatted(flag)));
+                {"dbMetadata":%s,"tables":["ORDERS"],"continueOnCatalogValidationFailure":%s}
+                """.formatted(CATALOG, flag)));
 
         if ("true".equals(flag)) {
             assertThat(response.getStatusCode()).isNull();
@@ -198,10 +247,8 @@ class DatabaseJsonCatalogTest {
         when(connection.prepareStatement(SELECT)).thenThrow(new SQLException("request-only diagnostic", "42000", 904));
         stubResult(corrected);
         when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, corrected, corrected);
-        String config = "{\"dbMetadataKey\":\"CATALOG\"}";
-
-        assertThat(step.getResponse(request(config)).getStatusCode()).isNull();
-        var next = request(config);
+        assertThat(step.getResponse(request(CONFIG)).getStatusCode()).isNull();
+        var next = request(CONFIG);
         next.setUsersQuery("List purchases for another request");
         assertThat(step.getResponse(next).getStatusCode()).isNull();
         verify(learning, times(2)).recordSlowQuery(isNull(), isNull(), anyLong());
@@ -224,7 +271,7 @@ class DatabaseJsonCatalogTest {
         when(connection.prepareStatement(SELECT)).thenThrow(new SQLException("query failure", "42000", 904));
         when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT);
 
-        var response = step.getResponse(request("{\"dbMetadataKey\":\"CATALOG\"}"));
+        var response = step.getResponse(request(CONFIG));
 
         assertThat(response.getStatusCode()).isEqualTo("ERROR");
         verify(learning, times(3)).recordFailure(null, 904, "42000");
@@ -236,7 +283,7 @@ class DatabaseJsonCatalogTest {
         var provider = mock(ISqlFailureLearningProvider.class);
         ReflectionTestUtils.setField(step, "failureLearningProvider", provider);
         doThrow(new IllegalStateException("offline")).when(provider).recordSession(isNull(), any());
-        var ctx = request("{\"dbMetadataKey\":\"CATALOG\"}");
+        var ctx = request(CONFIG);
         var session = new org.symphonykernel.UserSession();
         session.setRequestId("req-1");
         session.setUserId("test-user");
@@ -267,7 +314,7 @@ class DatabaseJsonCatalogTest {
         stubResult(corrected);
         when(ai.execute(any(LLMRequest.class))).thenReturn(SELECT, corrected, corrected);
         for (String userId : List.of("owner", "other")) {
-            var ctx = request("{\"dbMetadataKey\":\"CATALOG\"}");
+            var ctx = request(CONFIG);
             var session = new org.symphonykernel.UserSession();
             session.setUserId(userId);
             ctx.setUserSession(session);
@@ -285,38 +332,44 @@ class DatabaseJsonCatalogTest {
     }
 
     @Test
-    void rejectsInvalidRequiredCatalogBeforeOpeningAnyConnection() {
+    @ExtendWith(OutputCaptureExtension.class)
+    void rejectsInvalidRequiredCatalogBeforeOpeningAnyConnection(CapturedOutput output) {
         var response = step.getResponse(request("""
-                {"dbMetadataKey":"UNKNOWN","schemas":["SALES"]}
+                {"dbMetadata":"{NO_DATA_FOUND}","schemas":["SALES"]}
                 """));
 
         assertThat(response.getStatusCode()).isEqualTo("ERROR");
-        assertThat(response.getData().get(0).path("error").asText()).contains("dbMetadataKey");
+        assertThat(response.getData().get(0).path("error").asText())
+            .startsWith("Unable to complete the database query.").doesNotContain("dbMetadata", "NO_DATA_FOUND");
+        assertThat(output.getAll()).contains("Error in DatabaseStep", "dbMetadata must be an object");
         verifyNoInteractions(dataSource, ai);
     }
 
     @Test
-    void retiredCatalogKeyFailsBeforeJdbcDiscovery() {
+    @ExtendWith(OutputCaptureExtension.class)
+    void retiredCatalogKeyFailsBeforeJdbcDiscovery(CapturedOutput output) {
         var response = step.getResponse(request("""
-                {"dbMetadataPromptKey":"CATALOG","schemas":["SALES"]}
+                {"dbMetadataKey":"CATALOG","schemas":["SALES"]}
                 """));
 
         assertThat(response.getStatusCode()).isEqualTo("ERROR");
-        assertThat(response.getData().get(0).path("error").asText()).contains("with dbMetadataKey");
+        assertThat(response.getData().get(0).path("error").asText())
+            .startsWith("Unable to complete the database query.").doesNotContain("dbMetadataKey");
+        assertThat(output.getAll()).contains("Error in DatabaseStep", "Replace dbMetadataKey with dbMetadata");
         verifyNoInteractions(dataSource, ai);
     }
 
         @Test
         void explicitSemanticRequestWithoutReadyIndexNeverQueriesOrEmbedsRows() throws Exception {
-        prompts.getPromptsContentMap().put("VECTOR", """
+        String vectorCatalog = """
             {"schemas":{"SALES":{"views":{"PRODUCTS":{"columns":{"varchar":["ID","DESCRIPTION","CATEGORY"]},
               "columnOptions":{"DESCRIPTION":{"vectorize":true,"snapshotKey":"description-v1","rowKey":"ID",
                 "scopeRevision":"public-v1","sharedReadOnlyAudience":true,"filterColumns":["CATEGORY"]}}}}}}}
-            """);
+            """;
         ReflectionTestUtils.setField(step, "environment", new org.springframework.mock.env.MockEnvironment());
         var ctx = request("""
-            {"dbMetadataKey":"VECTOR","dbname":"approved","views":["PRODUCTS"]}
-            """);
+            {"dbMetadata":%s,"dbname":"approved","views":["PRODUCTS"]}
+            """.formatted(vectorCatalog));
         ctx.setVariables(mapper.readTree("""
             {"semanticSearch":{"snapshotKey":"description-v1","query":"soft floral"}}
             """));
@@ -344,21 +397,21 @@ class DatabaseJsonCatalogTest {
         @Test
         @ExtendWith(OutputCaptureExtension.class)
         void warnsAtLoadTimeAndExcludesInvalidCatalogReferences(CapturedOutput output) throws Exception {
-        var documents = Map.of("CATALOG", CATALOG, "EXAMPLES", """
+        String examples = """
             [{"intent":"orders status","sqlQuery":"SELECT status FROM SALES.ORDERS"},
              {"intent":"orders status","sql_query":"SELECT id FROM SALES.SECRET_LIST"},
              {"intent":"unrelated inventory","sql_query":"SELECT id FROM OTHER.INVENTORY"},
              {"intent":"unqualified orders","sql_query":"SELECT id FROM ORDERS"}]
-            """);
+            """;
         var catalog = JsonSqlCatalog.load(mapper, mapper.readTree("""
-            {"dbMetadataKey":"CATALOG","cannedQueriesKey":"EXAMPLES"}
-            """), List.of("SALES"), List.of("ORDERS"), List.of(), documents::get);
+            {"dbMetadata":%s,"cannedQueries":%s}
+            """.formatted(CATALOG, examples)), List.of("SALES"), List.of("ORDERS"), List.of());
 
         assertThat(output.getAll()).contains(
             "Ignoring JSON catalog relationship #1 for SALES.ORDERS: out-of-scope objects: [SALES.SECRET_LIST]",
-            "Ignoring cannedQueriesKey example #2: out-of-scope objects: [SALES.SECRET_LIST]",
-            "Ignoring cannedQueriesKey example #3: out-of-scope objects: [OTHER.INVENTORY]",
-            "Ignoring cannedQueriesKey example #4: Use schema-qualified names");
+            "Ignoring cannedQueries example #2: out-of-scope objects: [SALES.SECRET_LIST]",
+            "Ignoring cannedQueries example #3: out-of-scope objects: [OTHER.INVENTORY]",
+            "Ignoring cannedQueries example #4: Use schema-qualified names");
         for (boolean retry : List.of(false, true)) {
             assertThat(catalog.promptContext("orders status inventory", retry))
                 .contains("SELECT status FROM SALES.ORDERS")
@@ -369,16 +422,16 @@ class DatabaseJsonCatalogTest {
         @Test
             @ExtendWith(OutputCaptureExtension.class)
             void validatesMappingAndFriendlyNameTargets(CapturedOutput output) throws Exception {
-            var documents = Map.of("CATALOG", CATALOG, "MAP", """
+            String mappings = """
                 {"default_column_mappings":[
                  {"friendly":"order status","table":"sales.orders","column":"status"},
                  {"friendly":"order secret","table":"SALES.SECRET_LIST","column":"ID"},
                  {"friendly":"unused mapping","table":"SALES.ORDERS","column":"MISSING_COLUMN"}],
                  "core_fallback_tables":["SALES.ORDERS","OTHER.INVENTORY"]}
-                """);
+                """;
             var catalog = JsonSqlCatalog.load(mapper, mapper.readTree("""
-                {"dbMetadataKey":"CATALOG","nlsMappingsKey":"MAP"}
-                """), List.of("SALES"), List.of("ORDERS"), List.of(), documents::get);
+                {"dbMetadata":%s,"nlsMappings":%s}
+                """.formatted(CATALOG, mappings)), List.of("SALES"), List.of("ORDERS"), List.of());
             assertThat(output.getAll()).contains(
                 "Ignoring defaultColumnMappings #2: out-of-scope object: SALES.SECRET_LIST",
                 "Ignoring defaultColumnMappings #3: undeclared column MISSING_COLUMN on SALES.ORDERS",
@@ -399,17 +452,18 @@ class DatabaseJsonCatalogTest {
 
             @Test
         void filtersExamplesAndMappingsAndValidatesPhysicalSources() throws Exception {
-        var documents = Map.of("CATALOG", CATALOG, "MAP", """
+        String mappings = """
                 {"domainSynonyms":{"purchase":["orders"]},"defaultColumnMappings":[
                 {"friendly":"purchase status","table":"SALES.ORDERS","column":"STATUS"}],
                 "domainDependencyQueries":{"domain":{"sql":"DO_NOT_LOAD"}}}
-                """, "EXAMPLES", """
+                """;
+            String examples = """
                 [{"intent":"purchase status example","sql_query":"SELECT status FROM SALES.ORDERS"},
                  {"intent":"purchase status example","sql_query":"SELECT * FROM SALES.SECRET_LIST"}]
-                """);
+                """;
         var catalog = JsonSqlCatalog.load(mapper, mapper.readTree("""
-                {"dbMetadataKey":"CATALOG","cannedQueriesKey":"EXAMPLES","nlsMappingsKey":"MAP"}
-                """), List.of("SALES"), List.of("ORDERS"), List.of("ORDER_TOTALS"), documents::get);
+                {"dbMetadata":%s,"cannedQueries":%s,"nlsMappings":%s}
+                """.formatted(CATALOG, examples, mappings)), List.of("SALES"), List.of("ORDERS"), List.of("ORDER_TOTALS"));
 
         assertThat(catalog.promptContext("purchase status", false)).contains("Relevant business synonyms",
                 "Relevant business column mapping", "SELECT status FROM SALES.ORDERS", "SALES.ORDER_TOTALS")

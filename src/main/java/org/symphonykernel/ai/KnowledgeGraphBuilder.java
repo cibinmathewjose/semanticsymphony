@@ -1,5 +1,6 @@
 package org.symphonykernel.ai;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -176,6 +177,7 @@ public class KnowledgeGraphBuilder {
     // Caching for knowledge descriptions (thread-safe)
     private static final Object cacheLock = new Object();    
     private static String knowledgeDescJsonCache = null;
+    private Map<String, String> liveVectorCatalog;
     private static long knowledgeDescCacheTimestamp = 0;
 
     /**
@@ -356,6 +358,9 @@ public class KnowledgeGraphBuilder {
         if (resumeRequestId != null) {
             return resumePendingRequest(request, resumeRequestId);
         }
+        if (isUnavailableApprovalReply(request)) {
+            return buildResumeUnavailableResponse(request.getConversationId());
+        }
         try {
             String followup = matchHistoryFollowup(request);
             ChatResponse response = followup != null ? answerHistoryFollowup(request, followup)
@@ -381,6 +386,10 @@ public class KnowledgeGraphBuilder {
         String resumeRequestId = tryResumePendingInput(request);
         if (resumeRequestId != null) {
             return streamResumePendingRequest(request, resumeRequestId);
+        }
+        if (isUnavailableApprovalReply(request)) {
+            return Flux.just(streamEnvelope(null, request, "error", "resume",
+                    buildResumeUnavailableResponse(request.getConversationId()).getMessage(), null, 1, null));
         }
         try {
             String followup = matchHistoryFollowup(request);
@@ -1154,6 +1163,15 @@ public class KnowledgeGraphBuilder {
             return null;
         }
 
+        String conversationId = request.getConversationId();
+        if (isYesOrNo(query.strip())) {
+            UserSession target = findExistingSessionQuietly(conversationId);
+            if (belongsToRequest(target, request) && (isApprovalPrompt(target)
+                    || humanInLoopStateStore.isAwaitingInput(conversationId))) {
+                // An explicit approval target takes priority over the session's current pending turn.
+                return conversationId;
+            }
+        }
         String sessionId = request.getSession();
         String pendingRequestId = humanInLoopStateStore.getPendingRequestIdBySession(sessionId, request.getUser());
         if (pendingRequestId != null && !pendingRequestId.isBlank()
@@ -1161,12 +1179,38 @@ public class KnowledgeGraphBuilder {
             return pendingRequestId;
         }
 
-        String conversationId = request.getConversationId();
         if (conversationId != null && !conversationId.isBlank() && humanInLoopStateStore.isAwaitingInput(conversationId)
             && belongsToRequest(findExistingSessionQuietly(conversationId), request)) {
             return conversationId;
         }
         return null;
+    }
+
+    private boolean isUnavailableApprovalReply(ChatRequest request) {
+        if (request.getQuery() == null) return false;
+        String reply = request.getQuery().strip();
+        if (reply.matches("(?i)APPROVE [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")) return true;
+        if (!isYesOrNo(reply)) return false;
+        String sessionId = request.getSession();
+        if (sessionId == null || sessionId.isBlank() || request.getUser() == null || request.getUser().isBlank()) return false;
+        var history = sessionManager.getSessionHistory(sessionId);
+        if (history == null) return false;
+        var previous = history.stream().filter(turn -> belongsToRequest(turn, request))
+            .max(Comparator.comparing(UserSession::getCreateDt, Comparator.nullsFirst(Comparator.naturalOrder())))
+            .orElse(null);
+        // Expiry removes the checkpoint, but the owner-scoped transcript can still
+        // identify a bare reply to the last approval prompt. Never resume from it.
+        return previous != null && Status.PROCESSING.equalsIgnoreCase(previous.getStatus()) && isApprovalPrompt(previous);
+        }
+
+        private static boolean isApprovalPrompt(UserSession turn) {
+        String text = turn.getBotResponse();
+        return text != null && text.contains("Approve sending this exact JSON payload to MCP tool ")
+            && (text.contains("Reply YES to approve, or NO to stop.") || text.contains("Reply exactly `APPROVE "));
+    }
+
+    private static boolean isYesOrNo(String reply) {
+        return "yes".equalsIgnoreCase(reply) || "no".equalsIgnoreCase(reply);
     }
 
     private ChatResponse buildResumeUnavailableResponse(String requestId) {
@@ -1229,6 +1273,7 @@ public class KnowledgeGraphBuilder {
         }
         WorkflowCheckpoint checkpoint = workflowCheckpointStore.load(pausedRequestId);
         if (checkpoint == null || checkpoint.getKnowledgeName() == null || checkpoint.getKnowledgeName().isBlank()) {
+            logger.debug("Workflow event=resume_rejected requestId={} reason=checkpoint_unavailable", pausedRequestId);
             return null;
         }
 
@@ -1237,6 +1282,7 @@ public class KnowledgeGraphBuilder {
             return null;
         }
         if (request != null && !belongsToRequest(ctx.getUserSession(), request)) {
+            logger.debug("Workflow event=resume_rejected requestId={} reason=owner_or_session_mismatch", pausedRequestId);
             return null;
         }
 
@@ -1253,7 +1299,12 @@ public class KnowledgeGraphBuilder {
         String resumedInput = humanInLoopStateStore.claimAnswer(checkpoint, answer);
         if (resumedInput == null || resumedInput.isBlank()
             || agentic != null && !AgenticCheckpoint.validAnswer(resumedInput)) {
+            logger.debug("Workflow event=resume_rejected requestId={} reason=answer_not_claimed", pausedRequestId);
             return null;
+        }
+        if (agentic != null) {
+            logger.info("Agentic event=checkpoint_claimed requestId={} kind={}", pausedRequestId,
+                    agentic.approval() == null ? "clarification" : "approval");
         }
 
         ChatRequest resumeRequest = ctx.getRequest();
@@ -1692,6 +1743,9 @@ public class KnowledgeGraphBuilder {
      */
     private Knowledge matchKnowledge(String question, JsonNode params) {
         Knowledge matched = matchRegisteredKnowledge(question, params);
+        if (matched == null && question != null && question.startsWith("Key:") && knowledgeBaserepo.requiresLiveStatusChecks()) {
+            return null;
+        }
         return matched != null ? matched : matchFallbackOrDefaultKnowledge(question);
     }
 
@@ -1724,19 +1778,33 @@ public class KnowledgeGraphBuilder {
                 {
                     logger.debug("Direct knowledge match found for key {}", key);
                     return knowledge;
-                }   
+                }
+                if (knowledgeBaserepo.requiresLiveStatusChecks()) return null;
             }
             long now = System.currentTimeMillis();
             String jsonString;
             boolean cacheRefreshed = false;
-            synchronized (cacheLock) {
-                if (knowledgeDescJsonCache == null || now - knowledgeDescCacheTimestamp > symphonyConfig.getCacheTtlMs()) {
+            boolean live = knowledgeBaserepo.requiresLiveStatusChecks();
+            if (live) {
+                synchronized (this) {
                     knowledgeDescCache = knowledgeBaserepo.getActiveKnowledgeDescriptions();
-                    knowledgeDescJsonCache = objectMapper.writeValueAsString(knowledgeDescCache);
-                    knowledgeDescCacheTimestamp = now;
-                    cacheRefreshed = true;
+                    if (vectorMatcher != null && !knowledgeDescCache.equals(liveVectorCatalog)) {
+                        vectorMatcher.refreshIndex(knowledgeDescCache);
+                        liveVectorCatalog = new HashMap<>(knowledgeDescCache);
+                    }
                 }
-                jsonString = knowledgeDescJsonCache;
+                if (knowledgeDescCache.isEmpty()) return null;
+                jsonString = objectMapper.writeValueAsString(knowledgeDescCache);
+            } else {
+                synchronized (cacheLock) {
+                    if (knowledgeDescJsonCache == null || now - knowledgeDescCacheTimestamp > symphonyConfig.getCacheTtlMs()) {
+                        knowledgeDescCache = knowledgeBaserepo.getActiveKnowledgeDescriptions();
+                        knowledgeDescJsonCache = objectMapper.writeValueAsString(knowledgeDescCache);
+                        knowledgeDescCacheTimestamp = now;
+                        cacheRefreshed = true;
+                    }
+                    jsonString = knowledgeDescJsonCache;
+                }
             }
             // Refresh vector index when knowledge cache refreshes
             if (cacheRefreshed && vectorMatcher != null) {
@@ -1747,6 +1815,7 @@ public class KnowledgeGraphBuilder {
                 List<InMemoryVectorIntentMatcher.MatchResult> vectorMatches = vectorMatcher.findMatches(question);
                 if (!vectorMatches.isEmpty()) {
                     for (InMemoryVectorIntentMatcher.MatchResult match : vectorMatches) {
+                        if (live && !knowledgeDescCache.containsKey(match.getKnowledgeName())) continue;
                         Knowledge knowledge = knowledgeBaserepo.GetByName(match.getKnowledgeName());
                         if (knowledge != null) {
                             if (vectorMatches.size() > 1 && knowledge.getParams() != null && params != null) {
@@ -1776,7 +1845,7 @@ public class KnowledgeGraphBuilder {
                 return null;
             }
             for (String match : matches) {
-                if (match.isBlank()) {
+                if (match.isBlank() || live && !knowledgeDescCache.containsKey(match.trim())) {
                     continue;
                 }
                 Knowledge knowledge = knowledgeBaserepo.GetByName(match.trim());

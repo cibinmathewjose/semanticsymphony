@@ -1,19 +1,22 @@
 package org.symphonykernel.mcp;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.junit.jupiter.api.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-
-import java.time.Duration;
-import java.util.List;
-
-import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.symphonykernel.Knowledge;
+import org.symphonykernel.QueryType;
+import org.symphonykernel.core.IknowledgeBase;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -23,7 +26,136 @@ import io.modelcontextprotocol.spec.McpSchema;
 class MCPClientServiceTest {
     private final MCPClientService service = new MCPClientService();
 
+        @Test
+        @SuppressWarnings("unchecked")
+        void disablingKnowledgeHidesDiscoveredToolsAndBlocksCachedClientsWithoutAffectingHostServers() {
+        var repository = mock(IknowledgeBase.class);
+        var properties = new MCPClientProperties();
+        var host = new MCPClientProperties.ServerConfig();
+        host.setName("host");
+        host.setUrl("https://example.test/host");
+        properties.setServers(List.of(host));
+        var knowledge = new Knowledge();
+        knowledge.setName("registration");
+        knowledge.setType(QueryType.MCP);
+        knowledge.setData("{\"mcpServers\":{\"remote\":{\"url\":\"https://example.test/remote\"}}}");
+        when(repository.getActiveKnowledgeDescriptions()).thenReturn(Map.of("registration", "MCP registration"));
+        when(repository.GetByName("registration")).thenReturn(knowledge);
+        when(repository.requiresLiveStatusChecks()).thenReturn(true);
+        var registry = new MCPToolRegistry();
+        var mapper = new ObjectMapper();
+        ReflectionTestUtils.setField(registry, "knowledgeBase", repository);
+        ReflectionTestUtils.setField(registry, "objectMapper", mapper);
+        ReflectionTestUtils.setField(service, "toolRegistry", registry);
+        ReflectionTestUtils.setField(service, "knowledgeBase", repository);
+        ReflectionTestUtils.setField(service, "objectMapper", mapper);
+        ReflectionTestUtils.setField(service, "clientProperties", properties);
+        ReflectionTestUtils.setField(service, "lazyConnect", true);
+        service.reloadRegistrations();
+
+        var client = mock(McpSyncClient.class);
+        ((Map<String, McpSyncClient>) ReflectionTestUtils.getField(service, "clients")).put("remote", client);
+        when(client.listTools()).thenReturn(new McpSchema.ListToolsResult(List.of(
+            new McpSchema.Tool("lookup", "Lookup", null, null, null, null, null)), null));
+        service.registerDiscoveredTools("remote", client);
+        registry.registerExternalTool(new MCPToolDescriptor("host/lookup", "Host lookup", Map.of(), "MCP_EXTERNAL"));
+        assertThat(registry.getRegistry()).containsKeys("registration", "remote/lookup", "host/lookup");
+
+        when(repository.getActiveKnowledgeDescriptions()).thenReturn(Map.of());
+        when(repository.GetByName("registration")).thenReturn(null);
+        assertThat(registry.getRegistry()).containsOnlyKeys("host/lookup");
+        assertThat(registry.getTool("remote/lookup")).isNull();
+        assertThat(service.getRegisteredServers()).containsExactly("host");
+        assertThatThrownBy(() -> service.callTool("remote/lookup", Map.of()))
+            .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure ->
+                assertThat(failure.getKind()).isEqualTo(MCPClientService.ToolCallFailure.Kind.NOT_CONNECTED));
+        verify(client, never()).callTool(org.mockito.ArgumentMatchers.any(McpSchema.CallToolRequest.class));
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void approvedDispatchRejectsChangedRouteCredentialsReferenceAndToolSchema() {
+        var server = new MCPClientProperties.ServerConfig();
+        server.setUrl("https://example.test/demo");
+        server.setAuthKeyRef("demo_KEY");
+        ((Map<String, MCPClientProperties.ServerConfig>) ReflectionTestUtils.getField(service, "configuredServers"))
+            .put("demo", server);
+        var client = mock(McpSyncClient.class);
+        ((Map<String, McpSyncClient>) ReflectionTestUtils.getField(service, "clients")).put("demo", client);
+        ReflectionTestUtils.setField(service, "objectMapper", new ObjectMapper());
+        var registry = discoveryRegistry(new MCPClientProperties());
+        String tool = "demo/create_product";
+        when(registry.getTool(tool)).thenReturn(new MCPToolDescriptor(tool, "Create", Map.of("type", "object"), "MCP_EXTERNAL"));
+        String approval = service.approvalDestination(tool);
+        assertThat(approval).matches("[a-f0-9]{64}");
+
+        server.setUrl("https://other.example.test/demo");
+        assertThatThrownBy(() -> service.callApprovedTool(tool, Map.of(), approval))
+            .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure ->
+                assertThat(failure.getKind()).isEqualTo(MCPClientService.ToolCallFailure.Kind.DESTINATION_UNVERIFIED));
+        server.setUrl("https://example.test/demo");
+        server.setAuthKeyRef("OTHER_TENANT_KEY");
+        assertThatThrownBy(() -> service.callApprovedTool(tool, Map.of(), approval)).hasMessageContaining("changed");
+        server.setAuthKeyRef("demo_KEY");
+        when(registry.getTool(tool)).thenReturn(new MCPToolDescriptor(tool, "Create",
+            Map.of("type", "object", "required", List.of("name")), "MCP_EXTERNAL"));
+        assertThatThrownBy(() -> service.callApprovedTool(tool, Map.of(), approval)).hasMessageContaining("changed");
+        verifyNoInteractions(client);
+        }
+
     @Test
+    @SuppressWarnings("unchecked")
+    void distinguishesMcpErrorResultFromCallFailureWithoutExposingRemoteText() {
+        var client = mock(McpSyncClient.class);
+        ((Map<String, McpSyncClient>) ReflectionTestUtils.getField(service, "clients")).put("demo", client);
+        when(client.callTool(org.mockito.ArgumentMatchers.any(McpSchema.CallToolRequest.class)))
+                .thenReturn(new McpSchema.CallToolResult(List.of(new McpSchema.TextContent("private result")), true))
+                .thenThrow(new IllegalStateException("private transport detail"));
+
+        assertThatThrownBy(() -> service.callTool("demo/create_product", Map.of()))
+                .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure -> {
+                    assertThat(failure.getKind()).isEqualTo(MCPClientService.ToolCallFailure.Kind.TOOL_REPORTED_ERROR);
+                    assertThat(failure.getMessage()).doesNotContain("private result");
+                    assertThat(failure.getRemoteDetail()).isNull();
+                    assertThat(failure.getStreamDetail()).isNull();
+                });
+        assertThatThrownBy(() -> service.callTool("demo/create_product", Map.of()))
+                .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure -> {
+                    assertThat(failure.getKind()).isEqualTo(MCPClientService.ToolCallFailure.Kind.CALL_FAILED);
+                    assertThat(failure.getMessage()).doesNotContain("private transport detail");
+                });
+    }
+
+    @Test
+        @SuppressWarnings("unchecked")
+        void capturesBoundedSingleLineRemoteErrorDetailsOnlyWhenEnabled() {
+        var properties = new MCPClientProperties();
+        properties.setLogToolErrorDetails(true);
+        discoveryRegistry(properties);
+        var client = mock(McpSyncClient.class);
+        ((Map<String, McpSyncClient>) ReflectionTestUtils.getField(service, "clients")).put("demo", client);
+        when(client.callTool(org.mockito.ArgumentMatchers.any(McpSchema.CallToolRequest.class)))
+            .thenReturn(new McpSchema.CallToolResult(List.of(new McpSchema.TextContent(
+                "Product already exists\r\n" + "x".repeat(2500) + "omitted")), true));
+
+        assertThatThrownBy(() -> service.callTool("demo/create_product", Map.of()))
+            .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure -> {
+                assertThat(failure.getRemoteDetail()).startsWith("Product already exists  ").endsWith("…")
+                    .hasSize(2001).doesNotContain("\r", "\n", "omitted");
+                assertThat(failure.getMessage()).doesNotContain("Product already exists");
+                    assertThat(failure.getStreamDetail()).isNull();
+            });
+
+        properties.setLogToolErrorDetails(false);
+        properties.setStreamToolErrorDetails(true);
+        assertThatThrownBy(() -> service.callTool("demo/create_product", Map.of()))
+                .isInstanceOfSatisfying(MCPClientService.ToolCallFailure.class, failure -> {
+                    assertThat(failure.getStreamDetail()).startsWith("Product already exists").hasSize(2001);
+                    assertThat(failure.getRemoteDetail()).isNull();
+                });
+        }
+
+        @Test
     void resolvesCredentialByServerThenSkillAndHonorsExplicitReference() {
         var environment = new MockEnvironment()
                 .withProperty("api_key_sample_tool", "server-key")

@@ -32,17 +32,17 @@ import org.symphonykernel.core.IAIClient;
 import reactor.core.publisher.Flux;
 
 /**
- * StringAI implementation of the AI client interface.
+ * SpringAI implementation of the AI client interface.
  * <p>
  * This service provides AI capabilities using Spring AI's ChatModel for
  * processing text prompts and generating responses. It is conditionally loaded
- * when the ai.client.library.type property is set to "StringAI".
+ * when the ai.client.library.type property is set to "SpringAI".
  * </p>
  */
 @Service
 @ConditionalOnProperty(
         value = "ai.client.library.type",
-        havingValue = "StringAI"
+        havingValue = "SpringAI"
 )
 public class SpringAIHelper extends AIClientBase implements IAIClient {
 
@@ -62,13 +62,13 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
     RetryTemplate retryTemplate;
 
     /**
-     * Constructs a StringAIHelper with the specified connection properties.
+     * Constructs a SpringAIHelper with the specified connection properties.
      *
      * @param connectionProperties the Azure OpenAI connection configuration
      */
     public SpringAIHelper(AzureOpenAIConnectionProperties connectionProperties) {
         super(connectionProperties);
-        logger.info("AI processor : StringAI");
+        logger.info("AI processor : SpringAI");
     }
 
     /**
@@ -292,7 +292,7 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
      * Processes image input with a system message.
      * <p>
      * Note: This is a placeholder implementation. Image processing
-     * functionality needs to be implemented based on StringAI capabilities.
+     * functionality needs to be implemented based on SpringAI capabilities.
      * </p>
      *
      * @param systemMessage the system-level instructions
