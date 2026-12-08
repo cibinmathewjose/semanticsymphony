@@ -25,6 +25,34 @@ final class JdbcVectorSnapshotStore {
 
     record Snapshot(long generation, String fingerprint, String digest, Instant checked, String hash, byte[] payload) { }
 
+    void verifyAccess(boolean writer) throws SQLException {
+        try (var connection = database.getConnection()) {
+            try (var stmt = connection.prepareStatement("SELECT INDEX_ID,GENERATION,FINGERPRINT,SOURCE_DIGEST,"
+                    + "CHECKED_AT,PAYLOAD_HASH,PAYLOAD FROM " + table + " WHERE 1=0")) {
+                stmt.setQueryTimeout(15);
+                stmt.executeQuery().close();
+            }
+            if (writer) {
+                connection.setAutoCommit(false);
+                try {
+                    verifyWrite(connection, "INSERT INTO " + table + " (INDEX_ID) SELECT INDEX_ID FROM " + table + " WHERE 1=0");
+                    verifyWrite(connection, "UPDATE " + table + " SET LEASE_TOKEN=NULL,LEASE_UNTIL=NULL,GENERATION=0,"
+                            + "FINGERPRINT=NULL,SOURCE_DIGEST=NULL,SAVED_AT=NULL,CHECKED_AT=NULL,PAYLOAD_HASH=NULL,"
+                            + "PAYLOAD=NULL WHERE 1=0");
+                } finally {
+                    connection.rollback();
+                }
+            }
+        }
+    }
+
+    private static void verifyWrite(java.sql.Connection connection, String sql) throws SQLException {
+        try (var stmt = connection.prepareStatement(sql)) {
+            stmt.setQueryTimeout(15);
+            stmt.executeUpdate();
+        }
+    }
+
     Snapshot read(String key, long knownGeneration) throws SQLException, IOException {
         String metadata = "SELECT GENERATION,FINGERPRINT,SOURCE_DIGEST,CHECKED_AT,PAYLOAD_HASH FROM "
                 + table + " WHERE INDEX_ID=? AND GENERATION>0";

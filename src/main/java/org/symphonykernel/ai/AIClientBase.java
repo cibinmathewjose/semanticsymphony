@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -12,10 +12,8 @@ import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 import org.symphonykernel.LLMRequest;
 import org.symphonykernel.config.AzureOpenAIConnectionProperties;
-import org.symphonykernel.config.Constants;
 import org.symphonykernel.transformer.JsonTransformer;
 
 
@@ -41,7 +39,7 @@ public abstract class AIClientBase {
    protected AzureOpenAIConnectionProperties conProperties;
 
     private static int MAX_PARALLEL_EXECUTIONS = 5; // Configurable limit for parallel executions
-    private final ExecutorService executorService;
+    private final Executor executorService;
 
     /**
      * Constructs an AIClientBase with the given connection properties.
@@ -59,7 +57,7 @@ public abstract class AIClientBase {
             MAX_PARALLEL_EXECUTIONS = connectionProperties.getMaxParallel();
         }
 
-        executorService = Executors.newFixedThreadPool(MAX_PARALLEL_EXECUTIONS);
+        executorService = MdcTask.propagating(Executors.newFixedThreadPool(MAX_PARALLEL_EXECUTIONS));
         jsonTransformer = new JsonTransformer();
     }
 
@@ -96,6 +94,14 @@ public abstract class AIClientBase {
         } else {
             return process(request,llmFunction);
         }
+    }
+
+    protected boolean requiresPromptAggregation(LLMRequest request) {
+        if (request == null || request.getUserPrompt() == null || request.getSystemMessage() == null) return false;
+        String user = request.getUserPrompt();
+        String system = request.getSystemMessage();
+        boolean oversized = maxInputLength > 4000 && system.length() + user.length() > maxInputLength;
+        return user.contains(SPLITTER) || oversized && (system.contains(CHUNKS) || user.contains(CHUNKS));
     }
  
 
@@ -150,18 +156,14 @@ public abstract class AIClientBase {
     private <R> List<CompletableFuture<R>> getFuture(Object[] tools, String model,
             final String basePrompt, List<String> partList, Function<LLMRequest, R> llmFunction) {
         List<CompletableFuture<R>> futures = new ArrayList<>();
-        String traceId = MDC.get(Constants.LOGGER_TRACE_ID);
-        logger.info("Processing {} prompts in parallel with traceId {}", partList.size(), traceId);
+        logger.info("Processing {} prompts in parallel", partList.size());
         for (String part : partList) {          
             futures.add(CompletableFuture.supplyAsync(() -> {
-                MDC.put(Constants.LOGGER_TRACE_ID, traceId);
                 try {
                     return process(new LLMRequest(basePrompt, part, tools, model), llmFunction);
                 } catch (Exception e) {
                     logger.error("Error processing part in parallel: {}", e.getMessage(), e);
                     return null;
-                } finally {
-                    MDC.clear();
                 }
             }, executorService));
         }
@@ -303,14 +305,11 @@ public abstract class AIClientBase {
             return null;
         }
         List<CompletableFuture<R>> futures = new ArrayList<>();
-        String traceId = MDC.get(Constants.LOGGER_TRACE_ID);
-    
-        logger.info("Processing {} chunks in parallel with traceId {}", chunks.size(), traceId);
+        logger.info("Processing {} chunks in parallel", chunks.size());
        
         for (String part : chunks) {
 
             futures.add(CompletableFuture.supplyAsync(() -> {
-                MDC.put(Constants.LOGGER_TRACE_ID, traceId);
                 try {
                     R result;
                     logger.info("Processing chunks on {}", isSystemPromptChunk ? "system prompt" : "user prompt");
@@ -331,8 +330,6 @@ public abstract class AIClientBase {
                 } catch (Exception e) {
                     logger.error("Error processing part in parallel: {}", e.getMessage(), e);
                     return null;
-                } finally {
-                    MDC.clear();
                 }
             }, executorService));
 

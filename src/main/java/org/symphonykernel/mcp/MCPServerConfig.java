@@ -303,7 +303,7 @@ public class MCPServerConfig {
     private McpSchema.CallToolResult executeTool(String knowledgeName, Map<String, Object> args) {
         try {
             Knowledge kb = knowledgeBase.GetByName(knowledgeName);
-            if (kb == null) {
+            if (kb == null || !kb.isActive()) {
                 return new McpSchema.CallToolResult(
                     List.of(new McpSchema.TextContent("Tool not found: " + knowledgeName)),
                     true

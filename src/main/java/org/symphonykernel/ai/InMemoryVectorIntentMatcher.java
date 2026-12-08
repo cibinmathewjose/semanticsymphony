@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -32,8 +33,9 @@ import org.springframework.stereotype.Component;
  */
 @Component
 @ConditionalOnProperty(name = "symphony.intent.vector.enabled", havingValue = "true")
+@ConditionalOnExpression("!${symphony.intent.vector.database.enabled:false}")
 @ConditionalOnBean(EmbeddingModel.class)
-public class InMemoryVectorIntentMatcher {
+public class InMemoryVectorIntentMatcher implements VectorIntentMatcher {
 
     private static final Logger logger = LoggerFactory.getLogger(InMemoryVectorIntentMatcher.class);
 
@@ -59,43 +61,15 @@ public class InMemoryVectorIntentMatcher {
     }
 
     /**
-     * Result of a vector similarity match.
-     */
-    public static class MatchResult {
-        private final String knowledgeName;
-        private final double score;
-
-        /**
-         * Constructs a MatchResult.
-         *
-         * @param knowledgeName the matched knowledge name
-         * @param score the similarity score
-         */
-        public MatchResult(String knowledgeName, double score) {
-            this.knowledgeName = knowledgeName;
-            this.score = score;
-        }
-
-        /** @return the matched knowledge name */
-        public String getKnowledgeName() {
-            return knowledgeName;
-        }
-
-        /** @return the similarity score */
-        public double getScore() {
-            return score;
-        }
-    }
-
-    /**
      * Rebuilds the in-memory vector index from the supplied knowledge descriptions.
      * Each entry is embedded using the configured {@link EmbeddingModel} and stored
      * for later cosine-similarity comparisons.
      *
      * @param knowledgeDescriptions map of knowledge name to human-readable description
      */
+    @Override
     public void refreshIndex(Map<String, String> knowledgeDescriptions) {
-        if (knowledgeDescriptions == null || knowledgeDescriptions.isEmpty()) {
+        if (knowledgeDescriptions == null) {
             return;
         }
 
@@ -133,6 +107,7 @@ public class InMemoryVectorIntentMatcher {
      * @param query the user query text
      * @return matches sorted by descending cosine similarity, capped at top-K
      */
+    @Override
     public List<MatchResult> findMatches(String query) {
         if (embeddingIndex.isEmpty() || query == null || query.isBlank()) {
             return List.of();
@@ -140,7 +115,7 @@ public class InMemoryVectorIntentMatcher {
 
         float[] queryEmbedding;
         try {
-            queryEmbedding = embeddingModel.embed(query);
+            queryEmbedding = RequestTokenUsage.embedQuery(embeddingModel, query);
         } catch (Exception e) {
             logger.warn("Failed to embed query: {}", e.getMessage());
             return List.of();
@@ -171,6 +146,7 @@ public class InMemoryVectorIntentMatcher {
      *
      * @return true if the index is ready
      */
+    @Override
     public boolean isIndexReady() {
         return !embeddingIndex.isEmpty();
     }

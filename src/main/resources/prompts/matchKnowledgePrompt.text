@@ -1,4 +1,3 @@
-Analyze the user's question {{$QUESTION}} and identify the exact matched key-value pair from {{$DATA_SET}}. 
-Respond with the accurate match. The user's intention expressed in the question should exactly match the value field. 
-Only include the exact key name of the matched value and nothing else in the response. 
-If no accurate match is found, just say 'NONE'.
+Analyze the user's question {{$QUESTION}} and context variables {{$CTX_VAR}} to identify accurate intent matches from {{$DATA_SET}}.
+Return only the exact key if one entry matches. If multiple entries match, return up to four exact keys, comma-separated and ordered from strongest to weakest intent match.
+If no entry matches, return NONE. Do not include explanations or formatting.

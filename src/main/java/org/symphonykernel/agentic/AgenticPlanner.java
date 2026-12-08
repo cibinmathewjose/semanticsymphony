@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,15 +56,13 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
-/** Runs bounded planning against eligible read-only tools, with optional catalog restrictions. */
+/** Runs bounded planning against explicitly granted tools. */
 @Component
 public class AgenticPlanner {
     private static final Logger LOG = LoggerFactory.getLogger(AgenticPlanner.class);
     private static final String EXTERNAL = "MCP_EXTERNAL";
-    private static final String TOOL_NAME_FORMAT = "[A-Za-z0-9_.-]{1,128}(/[A-Za-z0-9_.-]{1,128})?";
-        private static final Pattern TOOL_WILDCARD = Pattern.compile(
-            "(?:[A-Za-z0-9_.-]{1,128}(?:/[A-Za-z0-9_.-]{0,128})?)?\\*");
-    private static final Pattern PROMPT_TOKEN = Pattern.compile("[A-Za-z0-9_./-]+");
+    private static final Pattern SIMPLE_DISPLAY_NAME = Pattern.compile("[A-Za-z0-9_.-]{1,128}(?:/[A-Za-z0-9_.-]{1,128})?");
+    private static final Pattern UNSAFE_DISPLAY_CHARS = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
     private static final Set<String> BLOCKED = Set.of("AGENTIC", "SYMPHONY", "HUMANLOOP", "AUTH",
             "EMAIL", "A2A", "MCP", "UNKNOWN");
     private static final int DEFAULT_MAX_PROMPT_CHARS = 64_000;
@@ -328,7 +325,6 @@ public class AgenticPlanner {
                     task = flowItem.getUserPrompt();
                 }
             }
-                // Interpolate only the model instructions, not the text used to select tools.
                 String modelInstructions = custom != null && TemplateResolver.hasPlaceholders(custom)
                         ? templateResolver.resolvePlaceholders(custom) : custom;
                 var reply = ctx.getAgenticReply();
@@ -358,11 +354,8 @@ public class AgenticPlanner {
                             + "The application, not the model, obtains authorization for the exact tool and arguments.")
                         + "\nSupplemental agent instructions:\n" + clip(modelInstructions, 8000)
                         + skillGuidance(config);
-                boolean configured = kb != null && QueryType.AGENTIC.equals(kb.getType()) && kb.getName() != null
-                    && !"dynamic-agentic".equals(kb.getName());
                 stage = "catalog";
-                Map<String, Tool> tools = catalog(clip(ctx.getUsersQuery(), 4000) + " " + clip(custom, 4000)
-                    + " " + clip(task, 4000), config, configured ? custom : null, configured ? task : null, approvals, budget);
+                Map<String, Tool> tools = catalog(config, approvals, budget);
             Map<String, JsonNode> resolved = new LinkedHashMap<>();
             copyValues(ctx.getResolvedValues(), resolved);
             List<String> observations = new ArrayList<>();
@@ -506,15 +499,15 @@ public class AgenticPlanner {
                     String name = call.tool().name();
                     boolean databaseLookup = isDatabase(call.tool()) && !call.args().has("semanticSearch");
                     if (databaseLookup && completedDatabaseLookups.contains(call)) {
-                        trace.debug("Skipping duplicate database lookup tool={}", name);
-                        observations.add(name + ": Duplicate lookup skipped. Use the prior result or ask for different data.");
+                        trace.debug("Skipping duplicate database lookup tool={}", safeToolName(name));
+                        observations.add(promptToolName(name) + ": Duplicate lookup skipped. Use the prior result or ask for different data.");
                         continue;
                     }
-                    progress.accept("Executing: " + name + "\n");
+                    progress.accept("Executing: " + safeToolName(name) + "\n");
                     JsonNode result = dispatch(call, ctx, resolved, budget, progress);
                     budget.remaining();
-                    progress.accept((result != null ? "Completed: " : "Failed: ") + name + "\n");
-                    observations.add(name + ": " + (result == null ? "Tool execution failed."
+                    progress.accept((result != null ? "Completed: " : "Failed: ") + safeToolName(name) + "\n");
+                    observations.add(promptToolName(name) + ": " + (result == null ? "Tool execution failed."
                             : databaseLookup && result.isArray() && result.isEmpty()
                                 ? "Lookup returned zero rows. This does not establish that the requested record does not exist; "
                                     + "a join or filter may have excluded it. Do not infer missing values."
@@ -608,9 +601,9 @@ public class AgenticPlanner {
         if (!restriction.isEmpty() && !restriction.contains(name)) {
             return unavailable(trace, name, "not in the configured read-only tool list");
         }
-        MCPToolDescriptor descriptor = toolRegistry.getTool(name);
+        MCPToolDescriptor descriptor = grantedTool(name);
         if (descriptor == null) {
-            return unavailable(trace, name, "not registered; check the exact name and active status in the Knowledge catalog");
+            return unavailable(trace, name, "not registered; check the exact name and A or S status in the Knowledge catalog");
         }
         if (!name.equals(descriptor.getName()) || EXTERNAL.equals(descriptor.getQueryType())) {
             return unavailable(trace, name, "default sources must be exact local Knowledge names");
@@ -711,7 +704,7 @@ public class AgenticPlanner {
         });
         for (int i = 0; i < configured.size(); i++) {
             String name = configured.get(i).textValue();
-            if (name == null || !name.matches(TOOL_NAME_FORMAT) || name.indexOf('/') < 1) {
+            if (MCPClientService.serverForQualifiedTool(name) == null) {
                 trace.warn("approval-config", "Invalid approvalTools[" + i + "]: expected an exact server/tool name.", null);
                 throw new AgentFailure("Approval tools must be exact external MCP names in both host approval-tools and write-tools.");
             }
@@ -731,102 +724,50 @@ public class AgenticPlanner {
         return result;
     }
 
-    private Map<String, Tool> catalog(String query, JsonNode config, String custom, String task, Set<String> approvals,
-            Budget budget) {
+    private Map<String, Tool> catalog(JsonNode config, Set<String> approvals, Budget budget) {
         RunTrace trace = budget.trace();
-        Set<String> allowed = names(readOnlyTools);
-        boolean restricted = !allowed.isEmpty();
-        String selection = restricted ? "host-allowlist" : "eligible-tools";
-        boolean exact = config.has("allowedTools");
-        Set<String> prefixes = new HashSet<>();
-        Set<String> discoveredServers = new HashSet<>();
-        boolean selectRegistrations = config.has("mcpRegistrations");
-        Set<String> registrationServers = selectRegistrations
-            ? registrationServers(config.get("mcpRegistrations"), budget) : Set.of();
-        if (exact) {
-            selection = "allowedTools";
+        boolean configured = config.has("allowedTools");
+        boolean registrations = config.has("mcpRegistrations");
+        Set<String> selected = new HashSet<>();
+        if (configured) {
             JsonNode names = config.get("allowedTools");
-            Set<String> subset = new HashSet<>();
             if (!names.isArray()) throw new AgentFailure("Agent allowedTools must be an array of names.");
             for (JsonNode name : names) {
                 String value = name.textValue();
-                if (value != null && TOOL_WILDCARD.matcher(value).matches()) {
-                    prefixes.add(value.substring(0, value.length() - 1));
-                } else if (value != null && value.matches(TOOL_NAME_FORMAT)) {
-                    subset.add(value);
-                } else {
-                    throw new AgentFailure("Agent allowedTools must contain exact tool names or trailing wildcard patterns.");
+                if (value == null || value.isBlank()) {
+                    throw new AgentFailure("Agent allowedTools must contain nonblank exact tool names.");
                 }
+                selected.add(value);
             }
-            allowed = callableSelections(subset, trace);
-            if (allowed.size() > maxTools) {
-                throw new AgentFailure("Agent allowedTools exceeds the tool catalog limit.");
-            }
-            restricted = true;
-        } else if (selectRegistrations) {
-            selection = "mcpRegistrations";
-            allowed = Set.of();
-            restricted = true;
-        } else if (custom != null || task != null) {
-            Set<String> inferred = mentionedTools(custom, task, discoveredServers, budget);
-            if (!inferred.isEmpty()) {
-                selection = "configured-prompts";
-                allowed = callableSelections(inferred, trace);
-                restricted = true;
-                exact = true;
-                if (allowed.size() > maxTools) {
-                    throw new AgentFailure("Configured prompt mentions more tools than the tool catalog limit.");
-                }
-            }
+        } else if (!registrations) {
+            selected.addAll(names(readOnlyTools));
         }
-        trace.debug("catalogSelection={} selectedCount={} wildcardCount={} registrationServers={} maxTools={}",
-            selection, allowed.size(), prefixes.size(), registrationServers.size(), maxTools);
-        if (restricted && allowed.isEmpty() && prefixes.isEmpty() && registrationServers.isEmpty()) {
-            return Map.of();
-        }
-        Set<String> selected = allowed;
-        boolean filterByName = restricted;
+
+        // Registrations can establish discovery context, never grants for the tools they expose.
+        Set<String> servers = registrations
+                ? new HashSet<>(registrationServers(config.get("mcpRegistrations"), budget)) : new HashSet<>();
         if (mcpClientService != null) {
-            Set<String> servers = new HashSet<>(registrationServers);
-            if (restricted) {
-                allowed.stream().filter(name -> name.indexOf('/') > 0)
-                        .map(name -> name.split("/", 2)[0]).forEach(servers::add);
-                prefixes.stream().filter(prefix -> prefix.indexOf('/') > 0)
-                        .map(prefix -> prefix.split("/", 2)[0]).forEach(servers::add);
-            }
-            if (!restricted || prefixes.stream().anyMatch(prefix -> prefix.indexOf('/') < 0)) {
-                for (String server : mcpClientService.getRegisteredServers()) {
-                    if (!restricted || prefixes.stream().anyMatch((server + "/")::startsWith)) {
-                        servers.add(server);
-                    }
+            for (String name : selected) {
+                budget.remaining();
+                String server = MCPClientService.serverForQualifiedTool(name);
+                if (server != null && exactTool(name, toolRegistry.getLocalTool(name)) == null) {
+                    servers.add(server);
                 }
             }
-            discoverServers(servers.stream().sorted().toList(), discoveredServers, budget);
+            discoverServers(servers.stream().sorted().toList(), budget);
         }
         Map<String, Tool> result = new LinkedHashMap<>();
         Map<String, String> excluded = new LinkedHashMap<>();
         int catalogChars = 0;
-        boolean registrationOnlySelection = !exact;
-        Map<String, MCPToolDescriptor> available = new LinkedHashMap<>();
-        toolRegistry.listTools().forEach(tool -> available.put(tool.getName(), tool));
-        boolean explicitAllowlist = config.has("allowedTools");
-        if (explicitAllowlist) {
-            selected.stream().filter(name -> name.indexOf('/') < 0).forEach(name ->
-                available.computeIfAbsent(name, key -> toolRegistry.getStepOnlyTool(key)));
-        }
-        var candidates = available.values().stream().filter(tool -> !filterByName || selected.contains(tool.getName())
-            || prefixes.stream().anyMatch(tool.getName()::startsWith)
-            || registrationOnlySelection && fromRegistration(tool, registrationServers))
-            .sorted(Comparator.comparing((MCPToolDescriptor tool) -> !selected.contains(tool.getName()))
-                .thenComparing(Comparator.comparingInt((MCPToolDescriptor tool) -> score(query, tool)).reversed())
-                .thenComparing(tool -> tool.getName())).toList();
-        for (MCPToolDescriptor descriptor : candidates) {
+        for (String name : selected.stream().sorted().toList()) {
             budget.remaining();
-            if (result.size() >= maxTools) break;
-            String name = descriptor.getName();
+            MCPToolDescriptor descriptor = grantedTool(name);
+            if (descriptor == null) continue;
             String type = descriptor.getQueryType();
-                String reason = !name.matches(TOOL_NAME_FORMAT) ? "invalid tool name"
-                    : approvals.contains(name) && EXTERNAL.equals(type) ? null : ineligibility(descriptor);
+            String reason = approvals.contains(name) && EXTERNAL.equals(type) ? null : ineligibility(descriptor);
+            if (reason == null && approvals.contains(name) && !EXTERNAL.equals(type)) {
+                reason = "approval tools must resolve to external MCP tools";
+            }
             if (reason != null) {
                 excluded.put(name, reason);
                 trace.debug("catalogExcluded tool={} reason={}", safeToolName(name), reason);
@@ -850,34 +791,39 @@ public class AgenticPlanner {
                 description += " For generated SQL, supply lookupQuestion. Reuse prior results instead of repeating a lookup.";
             }
             int entryChars = name.length() + description.length() + schemaChars + 4;
-            if (schemaChars <= 8000 && catalogChars + entryChars <= 45_000 && !hasReference(schema)) {
-                result.put(name, new Tool(name, type, description, schema, explicitAllowlist && selected.contains(name)));
+            if (result.size() < maxTools && schemaChars <= 8000 && catalogChars + entryChars <= 45_000 && !hasReference(schema)) {
+                result.put(name, new Tool(name, type, description, schema));
                 catalogChars += entryChars;
             } else {
                 String schemaReason = "schema references or catalog size limit";
                 excluded.put(name, schemaReason);
-                trace.debug("catalogExcluded tool={} reason={}", name, schemaReason);
+                trace.debug("catalogExcluded tool={} reason={}", safeToolName(name), schemaReason);
             }
         }
-        trace.debug("catalogCandidates={} eligibleTools={}", candidates.size(), result.keySet());
-        if (exact && !result.keySet().containsAll(selected)) {
+        trace.debug("catalogSelection={} selectedCount={} eligibleTools={}",
+                configured ? "allowedTools" : registrations ? "registrations-only" : "host-allowlist",
+                selected.size(), result.keySet().stream().map(AgenticPlanner::safeToolName).toList());
+        if (configured && !result.keySet().containsAll(selected)) {
             String missing = selected.stream().filter(name -> !result.containsKey(name)).sorted().findFirst().orElseThrow();
             trace.warn("catalog", "Configured tool '" + safeToolName(missing) + "': "
                     + excluded.getOrDefault(missing, "not registered, not discovered, or catalog limit reached"), null);
-            throw new AgentFailure("Configured agent tool is not allowed or unavailable: '" + missing + "'.");
-        }
-        for (String prefix : prefixes.stream().sorted().toList()) {
-            if (result.keySet().stream().noneMatch(name -> name.startsWith(prefix))) {
-                trace.warn("catalog", "No eligible tool added for wildcard '" + prefix + "*'; check discovery, read-only eligibility, and catalog limits.", null);
-            }
-        }
-        for (String server : registrationServers.stream().sorted().toList()) {
-            if (result.values().stream().noneMatch(tool -> EXTERNAL.equals(tool.type()) && tool.name().startsWith(server + "/"))) {
-                trace.warn("catalog", "No eligible tool added for MCP server '" + server
-                        + "'; check discovery, read-only eligibility, and catalog limits.", null);
-            }
+            throw new AgentFailure("Configured agent tool is not allowed or unavailable: '" + safeToolName(missing) + "'.");
         }
         return result;
+    }
+
+    private MCPToolDescriptor grantedTool(String name) {
+        // A qualified-looking local name must not be redirected to an MCP server.
+        if (MCPClientService.serverForQualifiedTool(name) != null) {
+            MCPToolDescriptor local = exactTool(name, toolRegistry.getLocalTool(name));
+            if (local != null) return local;
+        }
+        MCPToolDescriptor descriptor = exactTool(name, toolRegistry.getTool(name));
+        return descriptor != null ? descriptor : exactTool(name, toolRegistry.getStepOnlyTool(name));
+    }
+
+    private static MCPToolDescriptor exactTool(String name, MCPToolDescriptor descriptor) {
+        return descriptor != null && name.equals(descriptor.getName()) ? descriptor : null;
     }
 
     private Set<String> registrationServers(JsonNode config, Budget budget) {
@@ -885,7 +831,7 @@ public class AgenticPlanner {
         Set<String> names = new HashSet<>();
         for (JsonNode entry : config) {
             String name = entry.textValue();
-            if (name == null || !name.matches(TOOL_NAME_FORMAT) || name.indexOf('/') >= 0) {
+            if (name == null || name.isBlank()) {
                 throw new AgentFailure("Agent mcpRegistrations must contain exact MCP Knowledge names.");
             }
             names.add(name);
@@ -900,84 +846,27 @@ public class AgenticPlanner {
         Set<String> servers = new HashSet<>();
         for (String name : names.stream().sorted().toList()) {
             budget.remaining();
-            MCPToolDescriptor descriptor = toolRegistry.getTool(name);
-            Knowledge registration = descriptor != null && QueryType.MCP.name().equals(descriptor.getQueryType())
-                    ? knowledgeBase.GetByName(name) : null;
-            List<String> resolved = MCPClientService.knowledgeRegistrationServerNames(registration, mapper);
+            Knowledge registration = knowledgeBase.GetByName(name);
+            List<String> resolved = registration != null && name.equals(registration.getName())
+                    ? MCPClientService.knowledgeRegistrationServerNames(registration, mapper) : List.of();
             if (resolved.isEmpty()) {
-                trace.warn("catalog", "Ignoring mcpRegistrations entry '" + name
+                trace.warn("catalog", "Ignoring mcpRegistrations entry '" + safeToolName(name)
                         + "': not an active MCP server registration.", null);
             }
             for (String server : resolved) {
-                if (server.matches(TOOL_NAME_FORMAT) && server.indexOf('/') < 0 && registered.contains(server)) {
+                if (MCPClientService.isAgenticServerName(server) && registered.contains(server)) {
                     servers.add(server);
                 } else {
                     trace.warn("catalog", "Ignoring unavailable MCP server '" + safeToolName(server)
-                            + "' from registration '" + name + "'.", null);
+                            + "' from registration '" + safeToolName(name) + "'.", null);
                 }
             }
         }
         return servers;
     }
 
-    private static boolean fromRegistration(MCPToolDescriptor tool, Set<String> servers) {
-        if (!EXTERNAL.equals(tool.getQueryType())) return false;
-        int slash = tool.getName().indexOf('/');
-        return slash > 0 && servers.contains(tool.getName().substring(0, slash));
-    }
-
-    private Set<String> callableSelections(Set<String> selections, RunTrace trace) {
-        Set<String> callable = new HashSet<>();
-        for (String name : selections) {
-            MCPToolDescriptor descriptor = name.indexOf('/') < 0 ? toolRegistry.getTool(name) : null;
-            if (descriptor != null && QueryType.MCP.name().equals(descriptor.getQueryType())) {
-                trace.warn("catalog", "Ignoring MCP Knowledge entry '" + safeToolName(name)
-                        + "': it is not callable. Use Knowledge DATA.mcpRegistrations or select qualified tools in DATA.allowedTools.", null);
-            } else {
-                callable.add(name);
-            }
-        }
-        return callable;
-    }
-
-    private Set<String> mentionedTools(String custom, String task, Set<String> discoveredServers, Budget budget) {
-        Set<String> tokens = new HashSet<>();
-        collectPromptTokens(custom, 8000, tokens);
-        collectPromptTokens(task, 4000, tokens);
-        if (tokens.isEmpty()) return Set.of();
-        List<String> servers = mcpClientService == null ? List.of() : mcpClientService.getRegisteredServers().stream()
-            .filter(server -> tokens.stream().anyMatch(token -> token.startsWith(server + "/")))
-            .sorted().toList();
-        discoverServers(servers, discoveredServers, budget);
-        Set<String> registered = toolRegistry.listTools().stream().map(MCPToolDescriptor::getName)
-                .collect(Collectors.toSet());
-        Set<String> mentioned = new HashSet<>();
-        for (String token : tokens) {
-            if (registered.contains(token)) {
-                mentioned.add(token);
-                continue;
-            }
-            // Allow a sentence period after a tool name without matching a prefix of a different name.
-            String name = token.endsWith(".") ? token.substring(0, token.length() - 1) : token;
-            if (registered.contains(name) || name.matches(TOOL_NAME_FORMAT)
-                    && servers.stream().anyMatch(server -> name.startsWith(server + "/"))) {
-                mentioned.add(name);
-            }
-        }
-        return mentioned;
-    }
-
-    private static void collectPromptTokens(String prompt, int limit, Set<String> tokens) {
-        if (prompt == null) return;
-        var matches = PROMPT_TOKEN.matcher(prompt);
-        while (matches.find() && matches.end() <= limit) {
-            tokens.add(matches.group());
-        }
-    }
-
-    private void discoverServers(List<String> servers, Set<String> discoveredServers, Budget budget) {
+    private void discoverServers(List<String> servers, Budget budget) {
         for (String server : servers) {
-            if (!discoveredServers.add(server)) continue;
             budget.remaining();
             try {
                 mcpClientService.listToolsForServer(server);
@@ -1007,12 +896,12 @@ public class AgenticPlanner {
         if (QueryType.REST.name().equals(type) && !Boolean.TRUE.equals(descriptor.getReadOnlyHint())) {
             return "REST tool has not opted into public read-only access";
         }
-        int slash = name.indexOf('/');
         if (EXTERNAL.equals(type)) {
-            return slash > 0 && mcpClientService != null && mcpClientService.isChatToolAllowed(name.substring(0, slash), descriptor)
+            String server = MCPClientService.serverForQualifiedTool(name);
+            return server != null && mcpClientService != null && mcpClientService.isChatToolAllowed(server, descriptor)
                     ? null : "external MCP tool is not eligible for read-only chat";
         }
-        return slash < 0 ? null : "invalid local tool name";
+        return null;
     }
 
     private static boolean hasReference(JsonNode node) {
@@ -1028,13 +917,13 @@ public class AgenticPlanner {
         Tool tool = tools.get(requestedName);
         if (tool == null) {
             // The model controls this value; only echo it if it has the format of a tool identifier.
-            String displayName = safeToolName(requestedName);
+            String displayName = SIMPLE_DISPLAY_NAME.matcher(requestedName).matches() ? requestedName : "<invalid tool name>";
             throw new AgentFailure("Agent requested a tool that is not allowed: '" + displayName + "'.");
         }
         JsonNode args = action.path("arguments");
         if (args.isMissingNode()) args = mapper.createObjectNode();
         if (!args.isObject()) {
-            trace.warn("validate-actions", "Arguments must be an object for tool '" + tool.name()
+            trace.warn("validate-actions", "Arguments must be an object for tool '" + safeToolName(tool.name())
                     + "'. expected=object available=" + argumentType(args), null);
             throw invalidPlan();
         }
@@ -1042,7 +931,7 @@ public class AgenticPlanner {
         try {
             errors = SCHEMAS.getSchema(tool.schema()).validate(args);
         } catch (RuntimeException ex) {
-            trace.warn("validate-actions", "Could not validate schema for tool '" + tool.name() + "'.", ex);
+            trace.warn("validate-actions", "Could not validate schema for tool '" + safeToolName(tool.name()) + "'.", ex);
             throw new AgentFailure("An agent tool schema could not be validated.");
         }
         if (!errors.isEmpty()) {
@@ -1071,7 +960,7 @@ public class AgenticPlanner {
                     }
                 }
             });
-            trace.warn("validate-actions", "Arguments failed schema validation for tool '" + tool.name() + "'. expected="
+            trace.warn("validate-actions", "Arguments failed schema validation for tool '" + safeToolName(tool.name()) + "'. expected="
                     + schemaLog(expected) + " available=" + schemaLog(available) + " violations=" + schemaLog(violations)
                     + " violationCount=" + errors.size(), null);
             throw new AgentFailure("Agent tool arguments did not match the tool schema.");
@@ -1102,7 +991,16 @@ public class AgenticPlanner {
     }
 
     private static String safeToolName(String name) {
-        return name.matches(TOOL_NAME_FORMAT) ? name : "<invalid tool name>";
+        return UNSAFE_DISPLAY_CHARS.matcher(clip(name, 257)).replaceAll("?");
+    }
+
+    private static String promptToolName(String name) {
+        if (SIMPLE_DISPLAY_NAME.matcher(name).matches()) {
+            return name;
+        }
+        // JSON quoting preserves exact spelling, including whitespace, without creating prompt directives.
+        return TextNode.valueOf(name).toString().replace("<", "\\u003c").replace("\u0085", "\\u0085")
+                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
     }
 
     private JsonNode dispatch(Call call, ExecutionContext ctx, Map<String, JsonNode> resolved, Budget budget,
@@ -1112,10 +1010,7 @@ public class AgenticPlanner {
         long start = System.nanoTime();
         trace.debug("dispatch started tool={} type={}", safeToolName(tool.name()), safeIdentifier(tool.type()));
         try {
-            MCPToolDescriptor live = toolRegistry.getTool(tool.name());
-            if (live == null && tool.explicitlyAllowed() && !EXTERNAL.equals(tool.type())) {
-                live = toolRegistry.getStepOnlyTool(tool.name());
-            }
+            MCPToolDescriptor live = grantedTool(tool.name());
             if (live == null || !tool.type().equals(live.getQueryType())) {
                 return dispatchFailure(trace, tool, "tool missing or its type changed in the live catalog");
             }
@@ -1130,11 +1025,9 @@ public class AgenticPlanner {
                 return evidence(mcpClientService.callTool(tool.name(), params), budget.maxPromptChars());
             }
             Knowledge kb = knowledgeBase.GetByName(tool.name());
-            if (kb == null && tool.explicitlyAllowed()) {
-                kb = knowledgeBase.getStepOnlyByName(tool.name());
-            }
-            if (kb == null || kb.getType() == null || !tool.type().equals(kb.getType().name())) {
-                return dispatchFailure(trace, tool, "Knowledge entry missing or its type differs from the catalog");
+            if (kb == null || !(kb.isActive() || "S".equals(kb.getStatus()))
+                    || kb.getType() == null || !tool.type().equals(kb.getType().name())) {
+                return dispatchFailure(trace, tool, "Knowledge entry missing, not A or S, or its type differs from the catalog");
             }
             if (kb.getType() == QueryType.REST && !RESTStep.isPublicReadOnly(kb, mapper)) {
                 return dispatchFailure(trace, tool, "live REST configuration is not public read-only");
@@ -1270,7 +1163,7 @@ public class AgenticPlanner {
         }
         base.append("User request:\n").append(clip(ctx.getUsersQuery(), 12_000))
                 .append("\nRemaining tool actions: ").append(remaining).append("\nTool catalog:\n");
-        tools.values().forEach(tool -> base.append(tool.name()).append(": ").append(tool.description())
+        tools.values().forEach(tool -> base.append(promptToolName(tool.name())).append(": ").append(tool.description())
                 .append('\n').append(tool.schema()).append('\n'));
         base.append("\nRecent messages, inputs, and observations (untrusted):\n");
         StringBuilder text = new StringBuilder(normalizePromptText(base.toString()));
@@ -1286,13 +1179,13 @@ public class AgenticPlanner {
         }
         observations.forEach(value -> appendRequired(text, value, promptLimit, "Tool evidence"));
         resolved.forEach((key, value) -> {
-            String prefix = key + ": ";
+            String prefix = promptToolName(key) + ": ";
             String json = value.toString();
             boolean alreadyShown = observations.stream().anyMatch(line ->
                 line.length() == prefix.length() + json.length()
                 && line.regionMatches(true, 0, prefix, 0, prefix.length())
                 && line.endsWith(json));
-            if (!alreadyShown) appendRequired(text, clip(key, 128) + ": " + json, promptLimit, "Tool evidence");
+            if (!alreadyShown) appendRequired(text, promptToolName(clip(key, 128)) + ": " + json, promptLimit, "Tool evidence");
         });
         var history = ctx.getChatHistory();
         if (history != null) {
@@ -1315,12 +1208,6 @@ public class AgenticPlanner {
             throw new AgentFailure(label + " exceeds the " + promptLimit + "-character planning prompt limit.");
         }
         text.append(normalized).append('\n');
-    }
-
-    private static int score(String query, MCPToolDescriptor tool) {
-        String text = (tool.getName() + " " + clip(tool.getDescription(), 600)).toLowerCase(Locale.ROOT);
-        return (int) Arrays.stream(clip(query, 12_000).toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+"))
-                .filter(term -> term.length() >= 3 && text.contains(term)).distinct().count();
     }
 
     private static void copyValues(Map<String, JsonNode> from, Map<String, JsonNode> to) {
@@ -1378,11 +1265,7 @@ public class AgenticPlanner {
 
     private static AgentFailure invalidPlan() { return new AgentFailure("Agent returned an invalid plan."); }
     private static AgentFailure deadline() { return new AgentFailure("Agent execution exceeded its deadline."); }
-    private record Tool(String name, String type, String description, ObjectNode schema, boolean explicitlyAllowed) {
-        private Tool(String name, String type, String description, ObjectNode schema) {
-            this(name, type, description, schema, false);
-        }
-    }
+    private record Tool(String name, String type, String description, ObjectNode schema) { }
     private record Call(Tool tool, JsonNode args) { }
     private record SourceResult(String name, JsonNode evidence) { }
 
@@ -1471,7 +1354,7 @@ public class AgenticPlanner {
     }
 
     private static String safeIdentifier(String value) {
-        return value != null && value.matches(TOOL_NAME_FORMAT) ? value : "-";
+        return value == null || value.isBlank() ? "-" : safeToolName(value);
     }
 
     private static final class AgentFailure extends RuntimeException {

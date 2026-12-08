@@ -13,6 +13,20 @@ import org.symphonykernel.UserSessionStepDetails;
 @Component
 public interface IUserSessionBase {
 
+    /** Inserts a new turn; stores that enforce unique IDs return null on a collision. */
+    default UserSession createTurn(UserSession session) {
+        return save(session);
+    }
+
+    /** Starts accounting on a newly persisted turn, not on a resumed turn. */
+    default void startTokenUsage(String requestId) {
+    }
+
+    /** Atomically adds provider-reported counts; null means not reported. */
+    default void appendTokenUsage(String requestId, Long prompt, Long completion, Long total,
+            Long embedding, boolean missing) {
+    }
+
     /**
      * Retrieves a list of user sessions associated with the given ID.
      *

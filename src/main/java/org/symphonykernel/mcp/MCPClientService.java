@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -56,6 +57,7 @@ public class MCPClientService {
 
     private static final Logger logger = LoggerFactory.getLogger(MCPClientService.class);
     private static final String QUERY_TYPE_EXTERNAL = "MCP_EXTERNAL";
+    private static final Pattern QUALIFIED_NAME_SEGMENT = Pattern.compile("[A-Za-z0-9_.-]{1,128}");
     private static final String AUTH_TYPE_API_KEY_HEADER = "apiKeyHeader";
     private static final String AUTH_TYPE_BEARER = "bearerToken";
     private static final String AUTH_TYPE_API_KEY_QUERY = "apiKeyQuery";
@@ -387,7 +389,7 @@ public class MCPClientService {
         for (String name : activeDescriptions.keySet()) {
             try {
                 Knowledge kb = knowledgeBase.GetByName(name);
-                if (kb == null || kb.getType() != QueryType.MCP) {
+                if (kb == null || !kb.isActive() || kb.getType() != QueryType.MCP) {
                     continue;
                 }
                 for (ServerRegistration registration : knowledgeRegistrations(name, kb.getData(), objectMapper)) {
@@ -404,7 +406,7 @@ public class MCPClientService {
 
     /** Returns enabled server names declared by a server-registration Knowledge entry. */
     public static List<String> knowledgeRegistrationServerNames(Knowledge knowledge, ObjectMapper mapper) {
-        if (knowledge == null || knowledge.getType() != QueryType.MCP || knowledge.getName() == null) return List.of();
+        if (knowledge == null || !knowledge.isActive() || knowledge.getType() != QueryType.MCP || knowledge.getName() == null) return List.of();
         return knowledgeRegistrations(knowledge.getName(), knowledge.getData(), mapper).stream()
                 .filter(registration -> registration.node().path("enabled").asBoolean(true))
                 .map(ServerRegistration::name).distinct().sorted().toList();
@@ -744,6 +746,25 @@ public class MCPClientService {
         return knowledgeRegistrationServerNames(source, objectMapper).contains(server.getName());
     }
 
+    /** Checks whether a server name can be used in an exact agentic MCP route. */
+    public static boolean isAgenticServerName(String name) {
+        return name != null && QUALIFIED_NAME_SEGMENT.matcher(name).matches();
+    }
+
+    /** Returns the server portion of an exact agentic MCP route, or null for other names. */
+    public static String serverForQualifiedTool(String name) {
+        if (name == null) {
+            return null;
+        }
+        int slash = name.indexOf('/');
+        var segment = QUALIFIED_NAME_SEGMENT.matcher(name);
+        if (slash < 1 || !segment.region(0, slash).matches()
+            || !segment.region(slash + 1, name.length()).matches()) {
+            return null;
+        }
+        return name.substring(0, slash);
+    }
+
     /** Lists only the selected server's tools, connecting it on demand. */
     public List<MCPToolDescriptor> listToolsForServer(String serverName) {
         if (ensureConnected(serverName) == null) {
@@ -791,6 +812,7 @@ public class MCPClientService {
 
         McpSchema.CallToolResult result;
         try {
+            org.symphonykernel.ai.RequestTokenUsage.markMissing();
             result = client.callTool(new McpSchema.CallToolRequest(toolName, arguments));
         } catch (RuntimeException ex) {
             throw new ToolCallFailure(ToolCallFailure.Kind.CALL_FAILED, "MCP call did not return a tool result.", ex);

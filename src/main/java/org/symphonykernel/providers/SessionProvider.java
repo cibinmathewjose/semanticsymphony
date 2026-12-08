@@ -56,6 +56,15 @@ public class SessionProvider {
         this.userSessionsBase = userSessionsBase;
     }
 
+    public void startTokenUsage(String requestId) {
+        userSessionsBase.startTokenUsage(requestId);
+    }
+
+    public void appendTokenUsage(String requestId, Long prompt, Long completion, Long total,
+            Long embedding, boolean missing) {
+        userSessionsBase.appendTokenUsage(requestId, prompt, completion, total, embedding, missing);
+    }
+
     /**
      * Creates a user session based on the provided chat request.
      *
@@ -90,7 +99,12 @@ public class SessionProvider {
         }
         session.setCreateDt(Calendar.getInstance().getTime());
         session.setStatus("RECEIVED");
-        return userSessionsBase.save(session);
+        UserSession saved = userSessionsBase.createTurn(session);
+        if (saved != null) return saved;
+        session.setRequestId(UUID.randomUUID().toString());
+        saved = userSessionsBase.createTurn(session);
+        if (saved == null) throw new IllegalStateException("Unable to allocate a new request ID");
+        return saved;
     }
 
     /**

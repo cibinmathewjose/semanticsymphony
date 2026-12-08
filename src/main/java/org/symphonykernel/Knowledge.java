@@ -11,6 +11,22 @@ public class Knowledge extends KnowledgeDescription  {
 	
  
 	private QueryType type;
+	private String status = "A";
+
+	/** Returns the effective runtime status (active or step-only). */
+	public String getStatus() {
+		return status;
+	}
+
+	/** Sets the effective runtime status. */
+	public void setStatus(String status) {
+		this.status = status;
+	}
+
+	/** Whether this entry is eligible for direct routing and discovery. */
+	public boolean isActive() {
+		return "A".equals(status);
+	}
 	
 	
 	private String params;

@@ -79,7 +79,7 @@ public class AgenticSkills {
             if (descriptions == null) return;
             for (String name : descriptions.keySet()) {
                 var entry = knowledge.GetByName(name);
-                if (entry == null || entry.getType() != QueryType.AGENTIC || entry.getData() == null
+                if (entry == null || !entry.isActive() || entry.getType() != QueryType.AGENTIC || entry.getData() == null
                         || entry.getData().isBlank()) continue;
                 try {
                     var urls = configuredUrls(mapper.readTree(entry.getData()).path("skills"));

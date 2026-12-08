@@ -56,11 +56,8 @@ class MCPWorkflowTest {
                 """);
         when(registry.GetByName(workflow.getName())).thenReturn(workflow);
         for (Knowledge knowledge : new Knowledge[] {lookup, approval, next}) {
-            if (stepOnly) {
-                when(registry.getStepOnlyByName(knowledge.getName())).thenReturn(knowledge);
-            } else {
-                when(registry.GetByName(knowledge.getName())).thenReturn(knowledge);
-            }
+            knowledge.setStatus(stepOnly ? "S" : "A");
+            when(registry.GetByName(knowledge.getName())).thenReturn(knowledge);
         }
         when(mcp.callTool("warehouse/stock", Map.of("sku", "P17"))).thenReturn("{\"quantity\":7}");
         when(mcp.callTool("warehouse/check", Map.of("quantity", 7, "approval", "Continue")))
