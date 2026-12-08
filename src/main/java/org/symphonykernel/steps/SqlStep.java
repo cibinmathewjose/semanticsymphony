@@ -17,11 +17,9 @@ import org.symphonykernel.ChatResponse;
 import org.symphonykernel.ExecutionContext;
 import org.symphonykernel.Knowledge;
 import org.symphonykernel.core.IStep;
-import org.symphonykernel.core.IknowledgeBase;
 import org.symphonykernel.transformer.PlatformHelper;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -49,9 +47,6 @@ public class SqlStep extends  BaseStep {
 
     @Autowired
     private DataSource dataSource;
-
-    @Autowired
-    IknowledgeBase knowledgeBase;
 
     @Autowired
     PlatformHelper platformHelper;
@@ -178,7 +173,7 @@ public class SqlStep extends  BaseStep {
     }
 
     /**
-     * Executes a query by name with dynamic mapping.
+    * Executes a named internal mapping, whether active or step-only.
      *
      * @param name the name of the query
      * @param params the parameters for the query
@@ -186,18 +181,19 @@ public class SqlStep extends  BaseStep {
      */
     public JsonNode executeQueryByNameWithDynamicMapping(String name, Object... params) {
 
-        final ArrayNode[] array = new ArrayNode[1];
-        Knowledge kb = knowledgeBase.GetByName(name.trim());
-        if (kb != null) {
-            JsonNode variables = platformHelper.replaceJsonValue(kb.getParams(), params);
-            ExecutionContext ctx = new ExecutionContext();
-            ctx.setVariables(variables);
-            ctx.setKnowledge(kb);
-            array[0] = getResponse(ctx).getData();
+        if (name == null || name.isBlank()) {
+            return null;
         }
-        else
-            logger.warn("knowldge not found {}", name);
-        return array[0];
+        Knowledge kb = knowledgeBase.GetByName(name.trim());
+        if (kb == null) {
+            logger.warn("SQL mapping knowledge not found: {}", name);
+            return null;
+        }
+        JsonNode variables = platformHelper.replaceJsonValue(kb.getParams(), params);
+        ExecutionContext ctx = new ExecutionContext();
+        ctx.setVariables(variables);
+        ctx.setKnowledge(kb);
+        return getResponse(ctx).getData();
     }
    
    

@@ -117,6 +117,7 @@ public class A2AStep extends BaseStep {
             message.put("kind", "message");
             part.put("kind", "text");
         }
+        org.symphonykernel.ai.RequestTokenUsage.markMissing();
         JsonNode result = rpc(endpoint, version, token, modern ? "SendMessage" : "message/send", params, deadline);
         JsonNode reply = modern ? result.path("message") : result;
         if (reply.path("parts").isArray()) {

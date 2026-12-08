@@ -7,6 +7,7 @@ import java.sql.ResultSet;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -66,7 +67,44 @@ class VectorSnapshotsTest {
         verify(model, times(1)).embed(List.of("floral", "woody"));
     }
 
-    private static Connection source(List<String> ids, List<String> texts) throws Exception {
+        @Test
+        void persistsTextSourcesAndRanksOnlyUnchangedLiveEntries() throws Exception {
+        var store = mock(JdbcVectorSnapshotStore.class);
+        var model = mock(EmbeddingModel.class);
+        var mapper = new ObjectMapper();
+        var writer = new VectorSnapshots(store, mapper, model, "model-v1", Duration.ofHours(1));
+        var reader = new VectorSnapshots(store, mapper, model, "model-v1", Duration.ofHours(1));
+        var key = "intent:default";
+        var fingerprint = writer.textFingerprint(key);
+        var published = new AtomicReference<JdbcVectorSnapshotStore.Snapshot>();
+        when(store.acquire(key)).thenReturn("lease");
+        when(store.read(key, -1)).thenAnswer(call -> published.get());
+        doAnswer(call -> {
+            var previous = published.get();
+            published.set(new JdbcVectorSnapshotStore.Snapshot(previous == null ? 1 : previous.generation() + 1,
+                call.getArgument(2), call.getArgument(3), Instant.now(), call.getArgument(4), call.getArgument(5)));
+            return null;
+        }).when(store).publish(eq(key), eq("lease"), eq(fingerprint), any(), any(), any(byte[].class));
+        when(model.embed(List.of("stock: Inventory", "supplier: Vendors")))
+            .thenReturn(List.of(new float[]{1, 0}, new float[]{0, 1}));
+        when(model.embed(List.of("stock: Availability"))).thenReturn(List.of(new float[]{1, 0}));
+        when(model.embed("inventory")).thenReturn(new float[]{1, 0});
+        writer.reconcileText(key, fingerprint, () -> Map.of("stock", "stock: Inventory", "supplier", "supplier: Vendors"));
+        reader.restore(key, fingerprint);
+        var live = Map.of("stock", VectorSnapshots.textDigest("stock: Availability"),
+            "supplier", VectorSnapshots.textDigest("supplier: Vendors"));
+        assertThat(reader.rankText(key, fingerprint, "inventory", live, 0.5, 1)).isEmpty();
+
+        writer.reconcileText(key, fingerprint, () -> Map.of("stock", "stock: Availability", "supplier", "supplier: Vendors"));
+        var restarted = new VectorSnapshots(store, mapper, model, "model-v1", Duration.ofHours(1));
+        restarted.restore(key, fingerprint);
+        assertThat(restarted.rankText(key, fingerprint, "inventory", live, 0.5, 1))
+            .containsExactly(new VectorSnapshots.Hit("stock", 1));
+        verify(model).embed(List.of("stock: Inventory", "supplier: Vendors"));
+        verify(model).embed(List.of("stock: Availability"));
+        }
+
+        private static Connection source(List<String> ids, List<String> texts) throws Exception {
         var connection = mock(Connection.class);
         var statement = mock(PreparedStatement.class);
         var rows = mock(ResultSet.class);

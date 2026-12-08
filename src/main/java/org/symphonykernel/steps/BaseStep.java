@@ -109,15 +109,15 @@ public abstract class BaseStep  implements IStep {
     }
 
     protected Knowledge findFlowKnowledge(String name) {
-        Knowledge active = knowledgeBase.GetByName(name);
-        return active != null ? active : knowledgeBase.getStepOnlyByName(name);
+        return knowledgeBase.GetByName(name);
     }
 
     protected Knowledge findNamedKnowledge(ExecutionContext context) {
         String name = context.getName();
         var item = context.getCurrentFlowItem();
-        return name != null && item != null && name.equals(item.getName())
-                ? findFlowKnowledge(name) : knowledgeBase.GetByName(name);
+        Knowledge knowledge = knowledgeBase.GetByName(name);
+        return knowledge != null && (knowledge.isActive() || name != null && item != null && name.equals(item.getName()))
+            ? knowledge : null;
     }
 
     private void prepareNamedStep(ExecutionContext context, Knowledge kb) {

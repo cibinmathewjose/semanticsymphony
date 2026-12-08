@@ -26,6 +26,21 @@ import io.modelcontextprotocol.spec.McpSchema;
 class MCPClientServiceTest {
     private final MCPClientService service = new MCPClientService();
 
+    @Test
+    void parsesOnlyExactAgenticMcpRoutes() {
+        assertThat(MCPClientService.serverForQualifiedTool("Warehouse-1/stock_v2.0")).isEqualTo("Warehouse-1");
+        String maxSegment = "a".repeat(128);
+        assertThat(MCPClientService.serverForQualifiedTool(maxSegment + "/" + maxSegment)).isEqualTo(maxSegment);
+        assertThat(MCPClientService.serverForQualifiedTool(null)).isNull();
+        for (String name : List.of("warehouse", "/stock", "warehouse/", "warehouse/stock/extra", "warehouse/*",
+                " warehouse/stock", "warehouse/stock\n", "Warehouse EU/stock", maxSegment + "a/stock",
+                "warehouse/" + maxSegment + "a")) {
+            assertThat(MCPClientService.serverForQualifiedTool(name)).as("route %s", name).isNull();
+        }
+        assertThat(MCPClientService.isAgenticServerName("Warehouse-1")).isTrue();
+        assertThat(MCPClientService.isAgenticServerName("Warehouse-1/stock")).isFalse();
+    }
+
         @Test
         @SuppressWarnings("unchecked")
         void disablingKnowledgeHidesDiscoveredToolsAndBlocksCachedClientsWithoutAffectingHostServers() {
@@ -41,7 +56,6 @@ class MCPClientServiceTest {
         knowledge.setData("{\"mcpServers\":{\"remote\":{\"url\":\"https://example.test/remote\"}}}");
         when(repository.getActiveKnowledgeDescriptions()).thenReturn(Map.of("registration", "MCP registration"));
         when(repository.GetByName("registration")).thenReturn(knowledge);
-        when(repository.requiresLiveStatusChecks()).thenReturn(true);
         var registry = new MCPToolRegistry();
         var mapper = new ObjectMapper();
         ReflectionTestUtils.setField(registry, "knowledgeBase", repository);

@@ -7,7 +7,6 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Iterator;
@@ -60,6 +59,7 @@ import org.symphonykernel.steps.db.OracleDbIntrospector;
 import org.symphonykernel.steps.db.VectorSnapshots;
 import org.symphonykernel.transformer.TemplateResolver;
 
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -165,6 +165,14 @@ public class DatabaseStep extends BaseStep {
     private record VectorDefinition(String knowledgeName, String database, JsonSqlCatalog.VectorColumn column,
                                     String sourceRevision) { }
 
+    @PostConstruct
+    void initializeVectorStorage() {
+        if (!environment.getProperty("symphony.database.vector.knowledge", "").isBlank()) {
+            vectorSnapshots = VectorSnapshots.open(environment, "symphony.database.vector.", dataSource, objectMapper,
+                    embeddings.getIfUnique(), environment.getProperty("symphony.database.vector.writer", Boolean.class, false));
+        }
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public synchronized void startVectorWorker() {
         String names = environment.getProperty("symphony.database.vector.knowledge", "");
@@ -196,14 +204,6 @@ public class DatabaseStep extends BaseStep {
 
     private void refreshVectors(String names, boolean writer) {
         try {
-            if (vectorSnapshots == null) {
-                EmbeddingModel model = embeddings.getIfUnique();
-                if (dataSource == null || model == null) throw new IllegalStateException("Missing snapshot datasource or embedding model");
-                vectorSnapshots = new VectorSnapshots(dataSource,
-                        environment.getProperty("symphony.database.vector.table", "CS_COPILOT.SYMPHONY_VECTOR_SNAPSHOT"),
-                        objectMapper, model, environment.getRequiredProperty("symphony.database.vector.model-revision"),
-                    Duration.ofMinutes(environment.getProperty("symphony.database.vector.max-age-minutes", Long.class, 2_880L)));
-            }
             Map<String, VectorDefinition> definitions = new LinkedHashMap<>();
             IknowledgeBase repository = vectorKnowledgeBase.getObject();
             var active = repository.getActiveKnowledgeDescriptions().keySet();
@@ -211,7 +211,7 @@ public class DatabaseStep extends BaseStep {
                 String name = token.strip();
                 if (!active.contains(name)) continue;
                 Knowledge kb = repository.GetByName(name);
-                if (kb == null || kb.getType() != QueryType.DATABASE) continue;
+                if (kb == null || !kb.isActive() || kb.getType() != QueryType.DATABASE) continue;
                 JsonNode config = readConfig(kb);
                 JsonSqlCatalog catalog = loadCatalog(config);
                 if (catalog == null) continue;

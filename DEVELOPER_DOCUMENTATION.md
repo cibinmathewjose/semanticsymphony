@@ -383,6 +383,28 @@ spring.redis.host=${REDIS_HOST}
 spring.redis.port=${REDIS_PORT}
 ```
 
+### Persisted Vector Intent Matching
+
+Routing uses `VectorIntentMatcher`. With vector intent enabled, its default implementation keeps Knowledge embeddings in memory only. To share and retain them across restarts, use a configured snapshot table in the application's Oracle `DataSource`. Intent and SQL-column vectors can share a table:
+
+```properties
+symphony.intent.vector.enabled=true
+symphony.intent.vector.database.enabled=true
+symphony.intent.vector.database.model-revision=your-embedding-model-v1
+symphony.intent.vector.database.table=${SYMPHONY_INTENT_VECTOR_DATABASE_TABLE}
+symphony.intent.vector.database.catalog=default
+symphony.intent.vector.database.writer=true
+# Optional defaults:
+# symphony.intent.vector.database.refresh-seconds=300
+# symphony.intent.vector.database.max-age-minutes=2880
+```
+
+Create the snapshot table before enabling either database-backed vector feature. Set `SYMPHONY_INTENT_VECTOR_DATABASE_TABLE` for intent matching and `SYMPHONY_DATABASE_VECTOR_TABLE` for SQL-column indexing (enabled by a nonblank `symphony.database.vector.knowledge`). Neither table setting has a library default. Startup logs an error and fails if an enabled feature cannot access its table. Readers need `SELECT`; writers also need `INSERT` and `UPDATE`. An accessible but empty table is valid.
+
+Set `writer=true` on a publishing instance; other instances can leave it `false` (the default) and poll for snapshots every 30 seconds. The intent writer reconciles at startup and periodically, embedding only new or changed descriptions; it uses the effective active Knowledge catalog, including YAML entries. Replicas sharing a catalog must use the same catalog identifier and embedding model revision. Use different catalog identifiers for different environments or catalogs sharing a table, and change `model-revision` when changing the embedding model. No `VECTOR` column or change to the Knowledge tables is required.
+
+Only embeddings and change-detection metadata are persisted. Ranking runs in memory against the restored snapshot and excludes entries missing from the active catalog or whose descriptions have changed. If no usable snapshot or match is available, routing continues with its existing model matching fallback. Explicit `Key:` routing is unchanged.
+
 ### Spring Boot Auto-Configuration
 
 The framework provides auto-configuration through `SymphonyKernelAutoConfiguration`:
@@ -561,10 +583,10 @@ Handles file operations (PDF extraction, document parsing).
 ### 8. AgenticStep
 **Class**: `org.symphonykernel.steps.AgenticStep`
 
-Plans and runs eligible read-only tools. If `symphony.agentic.read-only-tools` is omitted or blank, all eligible read-only tools can be considered for the planning catalog, subject to catalog limits. Set it to a comma-separated list of exact, case-sensitive names to restrict the catalog further:
+Plans with explicitly allowed tools only. To enable tools when no per-agent list or registration selection is configured, set `symphony.agentic.read-only-tools` to a comma-separated list of exact, case-sensitive names. A blank or omitted host list grants no tools:
 
 ```properties
-# Optional restriction when the planner selects tools without configured tool names
+# Tool grants for agents without their own tool or registration selection
 symphony.agentic.read-only-tools=inventory-lookup,warehouse/get-stock
 # Exclude write-capable tools from agentic execution
 symphony.agentic.write-tools=update-inventory,warehouse/adjust-stock
@@ -585,13 +607,13 @@ Optional Knowledge `data` (a JSON string):
 }
 ```
 
-`allowedTools` is optional and case-sensitive; an empty array disables tools. Use exact names (`server/tool` for external MCP), `prefix*` for names starting with a prefix, `server/*` for eligible tools on one MCP server, or `*` for all eligible tools. For example, `"allowedTools": ["RDS_DB", "your-registered-server/*"]` keeps the database tool and discovers tools only on that MCP server. Exact entries take priority under catalog limits and still fail if unavailable. Wildcard matches are ranked and limited by the catalog; a wildcard that contributes no tool logs a warning without blocking other entries. Wildcards do not bypass read-only, write-block, or schema checks and are supported only in Knowledge `data.allowedTools`, not the host property or prompt text. When the list is omitted, a registered `AGENTIC` entry can still name exact tools in its configured prompts, including Symphony flow-item overrides.
+`allowedTools` takes precedence over the host list. An empty array disables tools. Local Knowledge names are nonblank, exact, and case-sensitive; punctuation such as `*` and `/` is literal, never a wildcard or a grant to another tool. External MCP tools use `server/tool`. An exact local `A` or `S` entry takes precedence over an external tool with the same name. Use the `allowedTools` array for names containing commas or leading or trailing whitespace, since the host list splits on commas and trims entries. Unavailable or blocked entries in `allowedTools` fail before planning.
 
 For `DATABASE` tools, tell the agent to send a standalone `lookupQuestion` naming the specific rows and fields to retrieve. For example, request product name and market in one lookup and raw-material trade names and proportions in another. Scoped calls use that question directly for SQL generation rather than rewriting the overall chat request. Within a planning segment, an identical successful lookup (same tool and arguments) is not executed again. Calls without `lookupQuestion` retain the original question behavior.
 
 The iterative planner includes complete tool results instead of clipping each result. Set `symphony.agentic.max-prompt-chars` in the host's Spring configuration to change the default and ceiling (64,000; accepted range: 1–1,000,000). Set `"maxPromptChars": 48000` in an AGENTIC Knowledge entry's `DATA`, or `"MaxPromptChars": 32000` on an individual Symphony flow item. The flow item takes precedence over Knowledge; both overrides must be positive integers no greater than the host ceiling. The limit applies to the assembled planner user prompt, not the system instructions, model output, or the model's token context window. If required tool evidence cannot fit, the planner stops rather than passing a partial result to the model. Database row limits and the size limit on clarification-only checkpoints still apply independently.
 
-In Cornerstone, only `A` (active) entries participate in Knowledge matching and ordinary tool discovery. `S` (step-only) entries require an exact name in a Symphony flow item or in the agent's `allowedTools`; wildcards, prompt mentions, and host defaults do not grant access. Other statuses, including `D` and null, are unavailable at runtime. This also blocks calls through a cached MCP connection when its Cornerstone registration is no longer active. MCP workflow tool specifications published at startup may still appear in the protocol's tool list until restart, but invocation checks the current status.
+In Cornerstone, `GetByName` returns executable `A` (active) or `S` (step-only) knowledge with its effective status. Either status is valid for an explicitly granted local agentic tool and is rechecked before invocation. Only `A` entries participate in user-question routing and ordinary tool discovery. A DB `D` disables the entry; a missing or unsupported DB status can fall back to YAML. Cached MCP connections are blocked when their Cornerstone registration is no longer active. MCP workflow tool specifications published at startup may still appear in the protocol's tool list until restart, but invocation checks the current status.
 
 Use `mcpRegistrations` to discover external tools from active `MCP` Knowledge registrations. To combine database and MCP tools, list each callable tool in `allowedTools`:
 
@@ -602,9 +624,9 @@ Use `mcpRegistrations` to discover external tools from active `MCP` Knowledge re
 }
 ```
 
-Each registration entry is an exact, case-sensitive Knowledge name, not a runtime server name or URL. When `allowedTools` is present, registrations can help discover tools but cannot add unlisted tools. If `mcpRegistrations` is present without `allowedTools`, only eligible tools from the selected registrations are considered; the planner does not fall back to prompt inference or the autonomous catalog. Missing registrations, unavailable servers, and servers with no eligible tools log warnings without blocking other selections. This property does not grant write access: approval-required tools still need exact names in both Knowledge arrays and both host lists.
+Each registration entry is an exact, case-sensitive Knowledge name, not a runtime server name or URL. Registrations can help discover tools but never grant access. `mcpRegistrations` without `allowedTools` grants no tools and does not use the host list. Approval-required tools still need exact names in both Knowledge arrays and both host lists.
 
-Configured selection takes precedence over `symphony.agentic.read-only-tools`. Without explicit selection or recognized prompt names, the agent uses the host's autonomous catalog. A recognized `MCP` Knowledge registration name in `allowedTools` or in a configured prompt is skipped with a warning; it is not callable and does not select its server's tools. Incoming chat text, history, payloads, and remote skill documents cannot grant tools. Selected tools must still pass the write, blocked-type, MCP eligibility, catalog-size, and schema checks. Use `allowedTools` when you want misspelled or unavailable local names to fail explicitly rather than relying on prompt matching. `maxIterations` can only lower the host cap.
+`MCP` Knowledge registrations are not callable. Listing one in `allowedTools` fails before planning, even when other listed tools are valid. Put registration names in `mcpRegistrations` and grant each callable external tool separately. Configured prompts, chat text, history, payloads, and remote skill documents cannot grant tools. Selected tools must still pass the write, blocked-type, MCP eligibility, catalog-size, and schema checks. `maxIterations` can only lower the host cap.
 
 For a declarative public API tool, register active `REST` Knowledge with a fixed HTTPS `url`, argument schemas in `params`, and `PublicReadOnly: true`, `Method: GET`, and `IncludeRequestBody: false` in its REST `data` template. `UrlParams` must be a query suffix (for example `?q={{$query}}`); the framework percent-encodes each substituted scalar and does not forward caller headers or follow redirects. `HeaderTemplate` is static in this mode. `ResultSelectors` can select a top-level key, and `ResultFields` can project the selected object or each object in an array. Review the endpoint to ensure that GET is read-only, and use only trusted definitions. Legacy REST definitions remain usable directly and in Symphony workflows, but must opt into this mode before an agent can call them.
 
@@ -622,7 +644,7 @@ Look for `Agentic` warnings with the request ID. The `stage` and `reason` identi
 
 For catalog selection, iteration budgets, model queue/call timing, tool timing, and terminal outcomes, temporarily set `logging.level.org.symphonykernel.agentic.AgenticPlanner=DEBUG`. The planner logs identifiers and operational metadata, not prompts, arguments, results, or raw exception messages.
 
-To refine a wildcard list, search INFO logs for `event=tool_invoked` and copy the `tool` values for the relevant request IDs. This records attempted invocations after guard checks, not merely discovered tools or successful outcomes.
+To verify which configured tools ran, search INFO logs for `event=tool_invoked` and the relevant request IDs. This records attempted invocations after guard checks, not merely discovered tools or successful outcomes.
 
 #### Remote agent skills
 
@@ -631,6 +653,7 @@ Add `skills` to the registered `AGENTIC` entry's `data`. A Symphony agent step u
 ```json
 {
   "skills": ["tavily.com/agent-setup/SKILL.md"],
+  "allowedTools": ["tavily/tavily_search"],
   "systemPrompt": "Call tavily/tavily_search to find relevant sources, then cite them."
 }
 ```
@@ -643,7 +666,7 @@ symphony.agentic.skills.allowed-urls=https://tavily.com/agent-setup/SKILL.md
 
 With an allowlist configured, Symphony downloads each referenced, approved URL once at startup and logs `Agent skill documents READY` or `NOT_READY` for each agent with skills. Fetches accept only a direct HTTPS `200` with Markdown or plain text, up to 16 KiB per document, with a five-second timeout. There are at most four URLs per agent and 24 approved URLs per host. Redirects are not followed; if the vendor redirects, review and configure the final Markdown URL explicitly. Restart after changing URLs or to reload a document. Agents with missing or invalid skills fail before planning; other agents remain available.
 
-Skills supply planning guidance. They do not execute setup commands, install packages, fetch linked files, or configure credentials or tools. Register the Tavily tool separately through the host's supported tool configuration. Use its actual discovered name in the configured prompt or in `allowedTools`. The existing read-only and argument-schema checks still apply. The skill readiness log confirms document loading, not Tavily connectivity or tool readiness.
+Skills supply planning guidance. They do not execute setup commands, install packages, fetch linked files, or configure credentials or tools. Register the Tavily tool separately through the host's supported tool configuration and list its exact qualified name in `allowedTools`. The existing read-only and argument-schema checks still apply. The skill readiness log confirms document loading, not Tavily connectivity or tool readiness.
 
 An active `MCP` Knowledge definition can register a server declaratively (`data.serverType: mcp`, `data.url`, and optional transport and auth settings). With `authType` set to `bearerToken`, `apiKeyHeader`, or `apiKeyQuery`, the client checks an explicit `authKeyRef` if supplied; otherwise it tries `api_key_<name>`, `API_KEY_<NAME>`, and `<NAME>_API_KEY` using the registered server name, then an optional `data.skillName`. Hyphens and dots in names become underscores. Values are read from Spring properties or the environment. Without a key the client does not connect. Never store new credentials in Knowledge; a skill document or user message cannot choose which secret is read.
 
@@ -687,7 +710,7 @@ Independently, set `symphony.mcp.client.stream-tool-error-details=true` and rest
 symphony.ai.default-knowledge=inventory-database,web-search,product-docs-search
 ```
 
-Use exact names of active local Knowledge entries, not type names. Chat routing first resumes pending workflow input, then classifies ordinary questions against prior turns for the same user and session. A confirmed follow-up first tries to answer from history alone. If history is insufficient or the attempt fails, the router rewrites the follow-up as a standalone question using those prior turns. Matching and execution use the rewritten question with the existing request context; chat history retains the original user text. If the router cannot resolve the reference, it asks the user to restate the request instead of guessing a workflow. Explicit `Key:` queries bypass follow-up classification. New, uncertain, and successfully rewritten questions go to registered Knowledge matching. On a miss, `symphony.ai.autonomous=true` selects dynamic agent planning; otherwise, the configured default list is used. With autonomy off and no defaults, an unmatched question has no route. SQL and MCP remain available as registered Knowledge, not as automatic fallbacks.
+Use exact names of local Knowledge entries with status `A` or `S`, not type names. Chat routing first resumes pending workflow input, then classifies ordinary questions against prior turns for the same user and session. A confirmed follow-up first tries to answer from history alone. If history is insufficient or the attempt fails, the router rewrites the follow-up as a standalone question using those prior turns. Matching and execution use the rewritten question with the existing request context; chat history retains the original user text. If the router cannot resolve the reference, it asks the user to restate the request instead of guessing a workflow. Explicit `Key:` queries bypass follow-up classification. New, uncertain, and successfully rewritten questions go to registered Knowledge matching. On a miss, `symphony.ai.autonomous=true` selects dynamic agent planning; otherwise, the configured default list is used. With autonomy off and no defaults, an unmatched question has no route. SQL and MCP remain available as registered Knowledge, not as automatic fallbacks.
 
 Generated answer text defaults to Markdown. To require a different format, explicitly specify it in the system prompt that generates the final answer (for example, “Return only a JSON object with these fields”). This does not change the chat event envelope, tool arguments, SQL, workflow data, or adaptive cards. Database row results expose a Markdown table for display while retaining the original JSON rows in the synchronous response data. The database system prompt guides SQL generation, not table presentation.
 

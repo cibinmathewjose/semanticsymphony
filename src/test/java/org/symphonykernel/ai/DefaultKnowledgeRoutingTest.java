@@ -6,9 +6,9 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import static org.mockito.ArgumentMatchers.any;
@@ -18,8 +18,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -28,6 +28,8 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.symphonykernel.ChatRequest;
 import org.symphonykernel.ChatResponse;
@@ -37,8 +39,8 @@ import org.symphonykernel.LLMRequest;
 import org.symphonykernel.UserSession;
 import org.symphonykernel.config.SymphonyConfig;
 import org.symphonykernel.core.IAIClient;
-import org.symphonykernel.core.IknowledgeBase;
 import org.symphonykernel.core.IStep;
+import org.symphonykernel.core.IknowledgeBase;
 import org.symphonykernel.providers.FileContentProvider;
 import org.symphonykernel.providers.SessionProvider;
 import org.symphonykernel.steps.HumanInLoopStateStore;
@@ -48,6 +50,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import reactor.core.publisher.Flux;
 
+@ExtendWith(OutputCaptureExtension.class)
 class DefaultKnowledgeRoutingTest {
     private static final String INITIAL_QUESTION = "List active chemicals with peptide in the name and count active formulas for each.";
     private static final String FOLLOWUP_QUESTION = "There are more, display all of them.";
@@ -62,7 +65,6 @@ class DefaultKnowledgeRoutingTest {
 
     @BeforeEach
     void prepare() {
-        clearKnowledgeCache();
         config = new Binder(new MapConfigurationPropertySource(Map.of(
                 "symphony.ai.autonomous", "true", "symphony.ai.default-knowledge", " db, web, docs, db ")))
                 .bind("symphony.ai", Bindable.of(SymphonyConfig.class)).get();
@@ -79,13 +81,8 @@ class DefaultKnowledgeRoutingTest {
         ReflectionTestUtils.setField(graph, "workflowCheckpointStore", mock(WorkflowCheckpointStore.class));
     }
 
-    @AfterEach
-    void clearKnowledgeCache() {
-        ReflectionTestUtils.setField(KnowledgeGraphBuilder.class, "knowledgeDescJsonCache", null);
-    }
-
     @Test
-    void registeredMatchesWinAndAutonomyDeterminesTheFallback() {
+    void registeredMatchesWinAndAutonomyDeterminesTheFallback(CapturedOutput logs) {
         var known = new Knowledge();
         known.setName("known");
         when(repository.GetByName("known")).thenReturn(known);
@@ -96,13 +93,16 @@ class DefaultKnowledgeRoutingTest {
             assertThat(route().getName()).isEqualTo(autonomous ? "dynamic-agentic" : "default-agentic");
         }
         assertThat(config.getDefaultKnowledge()).containsExactly("db", "web", "docs");
+        assertThat(logs.getAll()).contains(
+            "chat.route route=predefined_knowledge conversationId=none workflowRequestId=none knowledge=known",
+            "chat.route route=configured_default conversationId=none workflowRequestId=none knowledge=default-agentic",
+            "chat.route route=autonomous_agentic conversationId=none workflowRequestId=none knowledge=dynamic-agentic");
     }
 
     @Test
     void liveCatalogDropsDisabledNamesBeforeTheRoutingCacheExpires() {
         var known = new Knowledge();
         known.setName("known");
-        when(repository.requiresLiveStatusChecks()).thenReturn(true);
         when(repository.GetByName("known")).thenReturn(known);
         when(ai.evaluatePrompt("intent prompt")).thenReturn("known");
         assertThat(route()).isSameAs(known);
@@ -114,11 +114,36 @@ class DefaultKnowledgeRoutingTest {
         assertThat(route().getName()).isEqualTo("dynamic-agentic");
         verify(repository, times(1)).GetByName("known");
 
-        when(repository.GetByName("known")).thenReturn(null);
+        known.setStatus("S");
         var explicit = new ExecutionContext();
         explicit.setUsersQuery("Key: known");
         assertThatThrownBy(() -> graph.identifyIntent(explicit)).hasMessage("No matching knowledge found");
         verify(ai, times(1)).evaluatePrompt("updated intent prompt");
+    }
+
+    @Test
+    void rejectsStepOnlyModelMatchEvenWhenActiveCatalogStillListsIt() {
+        var stepOnly = new Knowledge();
+        stepOnly.setStatus("S");
+        when(repository.GetByName("known")).thenReturn(stepOnly);
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("known");
+
+        assertThat(route().getName()).isEqualTo("dynamic-agentic");
+    }
+
+    @Test
+    void rejectsStepOnlyVectorMatchEvenWhenActiveCatalogStillListsIt() {
+        var stepOnly = new Knowledge();
+        stepOnly.setStatus("S");
+        var vectorMatcher = mock(VectorIntentMatcher.class);
+        ReflectionTestUtils.setField(graph, "vectorMatcher", vectorMatcher);
+        when(vectorMatcher.findMatches("question")).thenReturn(
+                List.of(new VectorIntentMatcher.MatchResult("known", 1.0)));
+        when(repository.GetByName("known")).thenReturn(stepOnly);
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
+
+        assertThat(route().getName()).isEqualTo("dynamic-agentic");
+        verify(ai).evaluatePrompt("intent prompt");
     }
 
     @Test
@@ -130,6 +155,87 @@ class DefaultKnowledgeRoutingTest {
         assertThat(route().getName()).isEqualTo("dynamic-agentic");
         config.setAutonomous(false);
         assertThatThrownBy(this::route).hasMessage("No matching knowledge found");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyOneActiveMatchSkipsParameterValidation(boolean vector) {
+        var known = new Knowledge();
+        known.setName("known");
+        known.setParams("{\"formulaId\":{\"type\":\"number\"}}");
+        when(repository.GetByName("known")).thenReturn(known);
+        rankCandidates(vector, "missing", "known", "known");
+
+        assertThat(route()).isSameAs(known);
+        verify(prompts, never()).prepareMatchParamsPrompt(any(), any(), any());
+        if (vector) {
+            verifyNoInteractions(ai);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void multipleMatchesPreferACompatibleDefinitionEvenWithoutContextVariables(boolean vector) {
+        String formulaDefinition = "{\"formulaId\":{\"type\":\"number\"}}";
+        String materialDefinition = "{\"materialId\":{\"type\":\"number\"}}";
+        var generic = new Knowledge();
+        generic.setName("known");
+        var formula = new Knowledge();
+        formula.setName("formula");
+        formula.setParams(formulaDefinition);
+        var material = new Knowledge();
+        material.setName("material");
+        material.setParams(materialDefinition);
+        when(repository.GetByName("known")).thenReturn(generic);
+        when(repository.GetByName("formula")).thenReturn(formula);
+        when(repository.GetByName("material")).thenReturn(material);
+        when(repository.getActiveKnowledgeDescriptions()).thenReturn(
+                Map.of("known", "general", "formula", "formula details", "material", "material details"));
+        rankCandidates(vector, "known", "formula", "material");
+        when(prompts.prepareMatchParamsPrompt(formulaDefinition, "{}", "question")).thenReturn("validate formula");
+        when(prompts.prepareMatchParamsPrompt(materialDefinition, "{}", "question")).thenReturn("validate material");
+        when(ai.evaluatePrompt("validate formula")).thenReturn("NO");
+        when(ai.evaluatePrompt("validate material")).thenReturn(" YES ", "NO");
+
+        assertThat(route()).isSameAs(material);
+        assertThat(route()).isSameAs(generic);
+        if (vector) {
+            verify(prompts, never()).prepareMatchKnowledgePrompt(any(), any(), any());
+        }
+    }
+
+    @Test
+    void incompatibleVectorCandidatesFallBackToModelMatching() {
+        var known = new Knowledge();
+        known.setName("known");
+        known.setParams("{\"formulaId\":{\"type\":\"number\"}}");
+        var other = new Knowledge();
+        other.setName("other");
+        other.setParams("{\"materialId\":{\"type\":\"number\"}}");
+        when(repository.GetByName("known")).thenReturn(known);
+        when(repository.GetByName("other")).thenReturn(other);
+        when(repository.getActiveKnowledgeDescriptions()).thenReturn(Map.of("known", "formula", "other", "material"));
+        rankCandidates(true, "known", "other");
+        when(prompts.prepareMatchParamsPrompt(any(), eq("{}"), eq("question"))).thenReturn("validate params");
+        when(ai.evaluatePrompt("validate params")).thenReturn("NO");
+        when(prompts.prepareMatchKnowledgePrompt(any(), eq("question"), eq("{}"))).thenReturn("intent prompt");
+        when(ai.evaluatePrompt("intent prompt")).thenReturn("NONE");
+
+        assertThat(route().getName()).isEqualTo("dynamic-agentic");
+        verify(ai, times(2)).evaluatePrompt("validate params");
+        verify(ai).evaluatePrompt("intent prompt");
+    }
+
+    private void rankCandidates(boolean vector, String... names) {
+        if (vector) {
+            var matcher = mock(VectorIntentMatcher.class);
+            ReflectionTestUtils.setField(java.util.Objects.requireNonNull(graph), "vectorMatcher", matcher);
+            when(matcher.findMatches("question")).thenReturn(java.util.Arrays.stream(names)
+                    .map(name -> new VectorIntentMatcher.MatchResult(name, 0.9)).toList());
+        } else {
+            when(prompts.prepareMatchKnowledgePrompt(any(), eq("question"), eq("{}"))).thenReturn("intent prompt");
+            when(ai.evaluatePrompt("intent prompt")).thenReturn(String.join(", ", names));
+        }
     }
 
     @Test
@@ -145,23 +251,29 @@ class DefaultKnowledgeRoutingTest {
     }
 
     @Test
-    void explicitKeySkipsHistoryClassificationInBothModes() {
+    void explicitKeySkipsHistoryClassificationInBothModes(CapturedOutput logs) {
         var request = secondTurn();
         request.setQuery("Key: known");
         var known = new Knowledge();
         known.setName("known");
         when(repository.GetByName("known")).thenReturn(known);
-        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(new UserSession());
+        var current = new UserSession();
+        current.setRequestId("current-turn");
+        when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
         doAnswer(call -> new ChatResponse("key answer")).when(graph).getResponse(any(ExecutionContext.class));
         doAnswer(call -> Flux.just("key stream")).when(graph).streamResponse(any(ExecutionContext.class));
 
         assertThat(graph.process(request).getMessage()).isEqualTo("key answer");
         assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).isEqualTo("key stream");
         verifyNoInteractions(ai, prompts);
+        assertThat(logs.getAll()).contains("chat.start mode=response conversationId=previous",
+            "chat.start mode=stream conversationId=previous",
+            "chat.route route=predefined_knowledge conversationId=previous workflowRequestId=current-turn knowledge=known")
+            .doesNotContain("Key: known");
     }
 
     @Test
-    void pendingWorkflowTakesPriorityEvenWhenResumeIsUnavailable() {
+    void pendingWorkflowTakesPriorityEvenWhenResumeIsUnavailable(CapturedOutput logs) {
         var request = secondTurn();
         when(pending.getPendingRequestIdBySession("session", "user")).thenReturn("previous");
 
@@ -169,6 +281,8 @@ class DefaultKnowledgeRoutingTest {
         assertThat(graph.streamProcess(request).blockFirst(Duration.ofSeconds(1))).contains("\"stage\":\"resume\"");
         verify(sessions, never()).getPriorChatHistory(any());
         verifyNoInteractions(ai, repository, prompts);
+        assertThat(logs.getAll()).contains(
+            "chat.route route=human_input_unavailable conversationId=previous workflowRequestId=previous knowledge=none");
     }
 
     @Test
@@ -240,7 +354,7 @@ class DefaultKnowledgeRoutingTest {
     }
 
     @Test
-    void answeredFollowupBypassesAllKnowledgeAndTools() throws Exception {
+    void answeredFollowupBypassesAllKnowledgeAndTools(CapturedOutput logs) throws Exception {
         var request = secondTurn();
         var factory = mock(KnowledgeExecuterFactory.class);
         ReflectionTestUtils.setField(graph, "knowledgeExecuterFactory", factory);
@@ -275,6 +389,9 @@ class DefaultKnowledgeRoutingTest {
         verify(sessions, never()).createUserSession(any(ChatRequest.class));
         verify(sessions, never()).getChatHistory(any());
         verifyNoInteractions(repository, prompts, factory);
+        assertThat(logs.getAll()).contains("chat.route route=followup conversationId=previous")
+            .doesNotContain("chat.route route=predefined_knowledge", "chat.route route=configured_default",
+                "chat.route route=autonomous_agentic");
     }
 
     @ParameterizedTest
@@ -296,9 +413,7 @@ class DefaultKnowledgeRoutingTest {
         String context = request.getVariables().toString();
         when(prompts.prepareMatchKnowledgePrompt("{\"known\":\"description\"}", STANDALONE_QUESTION, context))
                 .thenReturn("intent prompt");
-        when(prompts.prepareMatchParamsPrompt("{}", context, STANDALONE_QUESTION)).thenReturn("validate params");
         when(prompts.prepareParamParserPrompt("{}", STANDALONE_QUESTION)).thenReturn("extract params");
-        when(ai.evaluatePrompt("validate params")).thenReturn("YES");
         when(ai.evaluatePrompt("extract params")).thenReturn("{}");
         when(ai.evaluatePrompt("intent prompt")).thenReturn("known".equals(expectedRoute) ? "known" : "NONE");
         when(sessions.createUserSession(eq(request), any(String.class))).thenReturn(current);
@@ -322,6 +437,7 @@ class DefaultKnowledgeRoutingTest {
         verify(graph).getResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
         verify(graph, times(3)).streamResponse(argThat(ctx -> isFallbackContext(ctx, expectedRoute)));
         verify(prompts, never()).prepareMatchKnowledgePrompt(any(), eq(FOLLOWUP_QUESTION), any());
+        verify(prompts, never()).prepareMatchParamsPrompt(any(), any(), any());
         if ("known".equals(expectedRoute)) {
             verify(prompts, times(4)).prepareParamParserPrompt("{}", STANDALONE_QUESTION);
         }

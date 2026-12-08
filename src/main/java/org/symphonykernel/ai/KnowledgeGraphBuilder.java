@@ -1,5 +1,6 @@
 package org.symphonykernel.ai;
 
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -56,7 +57,6 @@ import org.springframework.ai.chat.messages.Message;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.scheduler.Schedulers;
 
@@ -175,10 +175,7 @@ public class KnowledgeGraphBuilder {
     private ExecutorService executorService;
 
     // Caching for knowledge descriptions (thread-safe)
-    private static final Object cacheLock = new Object();    
-    private static String knowledgeDescJsonCache = null;
     private Map<String, String> liveVectorCatalog;
-    private static long knowledgeDescCacheTimestamp = 0;
 
     /**
      * Initializes the thread pool with the configured size. This method is
@@ -241,7 +238,7 @@ public class KnowledgeGraphBuilder {
     private FileContentProvider fileContentProvider;
 
     @Autowired(required = false)
-    private InMemoryVectorIntentMatcher vectorMatcher;
+    private VectorIntentMatcher vectorMatcher;
 
     @Autowired
     private HumanInLoopStateStore humanInLoopStateStore;
@@ -323,15 +320,15 @@ public class KnowledgeGraphBuilder {
         if (request != null) {
             params = request.getVariables();
         }
-        Knowledge knowledge = matchKnowledge(ctx.getUsersQuery(), params);
-        if (knowledge == null) {
-            throw new IllegalStateException("No matching knowledge found");
-        }
-        return assignKnowledge(ctx, knowledge);
+        KnowledgeRoute route = requireMatchingKnowledge(ctx.getUsersQuery(), params, request);
+        return assignRoutedKnowledge(ctx, route);
     }
 
-    private ExecutionContext assignKnowledge(ExecutionContext ctx, Knowledge knowledge) {
-        logger.debug("Knowldge idetified as {}", knowledge.getName());
+    private ExecutionContext assignRoutedKnowledge(ExecutionContext ctx, KnowledgeRoute route) {
+        ChatRequest request = ctx.getRequest();
+        Knowledge knowledge = route.knowledge();
+        logChatRoute(route.name(), request == null ? null : request.getConversationId(),
+            ctx.getRequestId(), knowledge);
         ctx.setKnowledge(knowledge);
         UserSession s = ctx.getUserSession();
         if (s != null) {
@@ -349,26 +346,37 @@ public class KnowledgeGraphBuilder {
      * @return the chat response
      */
     public ChatResponse process(ChatRequest request) {      
+        return RequestTokenUsage.with(new RequestTokenUsage(sessionManager, null), () -> processTurn(request));
+    }
+
+    private ChatResponse processTurn(ChatRequest request) {
         long start = System.nanoTime();
-        logger.debug("Processing request: {}", request != null ? request.getQuery() : "Received null request");       
         if (request == null) {
             return new ChatResponse("Request is null");
         }
+        logChatStart("response", request.getConversationId());
         String resumeRequestId = tryResumePendingInput(request);
         if (resumeRequestId != null) {
             return resumePendingRequest(request, resumeRequestId);
         }
         if (isUnavailableApprovalReply(request)) {
+            logChatRoute("human_input_unavailable", request.getConversationId(), null, null);
             return buildResumeUnavailableResponse(request.getConversationId());
         }
         try {
             String followup = matchHistoryFollowup(request);
-            ChatResponse response = followup != null ? answerHistoryFollowup(request, followup)
-                    : getResponse(prepareContext(request));
+            ChatResponse response;
+            if (followup != null) {
+                logChatRoute("followup", request.getConversationId(), null, null);
+                response = answerHistoryFollowup(request, followup);
+            } else {
+                response = getResponse(prepareContext(request));
+            }
             long durationMs = (System.nanoTime() - start) / 1_000_000;
             logger.info("Processed request in {} ms", durationMs);
             return response;
         } catch (Exception ex) {
+            saveUnboundFailedTurn(request, ex);
             throw new RuntimeException("Error processing request", ex);
         }
     }
@@ -379,25 +387,58 @@ public class KnowledgeGraphBuilder {
      * @return a Flux stream of response strings
      */
     public Flux<String> streamProcess(ChatRequest request) {      
+        return Flux.defer(() -> {
+            RequestTokenUsage scope = new RequestTokenUsage(sessionManager, null);
+            return scope.propagate(RequestTokenUsage.with(scope, () -> streamTurn(request))
+                    .doOnError(error -> RequestTokenUsage.with(scope, () -> {
+                        saveUnboundFailedTurn(request, error);
+                        return null;
+                    })));
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Flux<String> streamTurn(ChatRequest request) {
         if (request == null) {
             AtomicLong sequence = new AtomicLong(0);
             return Flux.just(streamEnvelope(null, request, "error", "request", "Request is null", null, sequence.incrementAndGet(), null));
         }
+        logChatStart("stream", request.getConversationId());
         String resumeRequestId = tryResumePendingInput(request);
         if (resumeRequestId != null) {
             return streamResumePendingRequest(request, resumeRequestId);
         }
         if (isUnavailableApprovalReply(request)) {
+            logChatRoute("human_input_unavailable", request.getConversationId(), null, null);
             return Flux.just(streamEnvelope(null, request, "error", "resume",
                     buildResumeUnavailableResponse(request.getConversationId()).getMessage(), null, 1, null));
         }
         try {
             String followup = matchHistoryFollowup(request);
-            return followup != null ? streamHistoryFollowup(request, followup)
-                    : streamResponse(prepareContext(request));
+            if (followup != null) {
+                logChatRoute("followup", request.getConversationId(), null, null);
+                return streamHistoryFollowup(request, followup);
+            }
+            return streamResponse(prepareContext(request));
         } catch (Exception ex) {
+            saveUnboundFailedTurn(request, ex);
             throw new RuntimeException("Error processing request", ex);
         } 
+    }
+
+    private static void logChatStart(String mode, String conversationId) {
+        logger.atInfo().addArgument(mode).addArgument(() -> logValue(conversationId))
+            .log("chat.start mode={} conversationId={}");
+    }
+
+    private static void logChatRoute(String route, String conversationId, String workflowRequestId, Knowledge knowledge) {
+        logger.atInfo().addArgument(route).addArgument(() -> logValue(conversationId))
+            .addArgument(() -> logValue(workflowRequestId))
+            .addArgument(() -> logValue(knowledge == null ? null : knowledge.getName()))
+            .log("chat.route route={} conversationId={} workflowRequestId={} knowledge={}");
+    }
+
+    private static String logValue(String value) {
+        return value == null || value.isBlank() ? "none" : value.replace('\r', '_').replace('\n', '_');
     }
 
     private boolean belongsToRequest(UserSession session, ChatRequest request) {
@@ -442,17 +483,33 @@ public class KnowledgeGraphBuilder {
 
     private UserSession createTurn(ChatRequest request) {
         String id = request.getConversationId();
+        UserSession turn;
         if (id != null && (id.isBlank() || findExistingSessionQuietly(id) != null)) {
-            return sessionManager.createUserSession(request, UUID.randomUUID().toString());
+            turn = sessionManager.createUserSession(request, UUID.randomUUID().toString());
+        } else {
+            turn = sessionManager.createUserSession(request);
         }
-        return sessionManager.createUserSession(request);
+        RequestTokenUsage scope = RequestTokenUsage.current();
+        if (scope != null && turn != null) scope.bindNewTurn(turn.getRequestId());
+        return turn;
+    }
+
+    private void saveUnboundFailedTurn(ChatRequest request, Throwable failure) {
+        RequestTokenUsage scope = RequestTokenUsage.current();
+        if (request == null || scope == null || !scope.hasUnboundUsage()) return;
+        try {
+            UserSession turn = createTurn(request);
+            if (turn != null) sessionManager.updateUserSession(turn, "Unable to complete the request.", Status.FAILED);
+        } catch (RuntimeException ex) {
+            if (ex != failure) failure.addSuppressed(ex);
+        }
     }
 
     private ChatResponse answerHistoryFollowup(ChatRequest request, String input) {
         ExecutionContext ctx = initializeContext(request);
         if (ctx.isIsAsync()) {
             ctx.setUserSession(createTurn(request));
-            executorService.submit(() -> {
+            executorService.submit(MdcTask.capture(() -> {
                 try {
                     String answer = tryHistoryAnswer(ctx, input);
                     if (answer != null) {
@@ -472,7 +529,7 @@ public class KnowledgeGraphBuilder {
                     failed.setStatusCode(Status.FAILED);
                     sessionManager.updateUserSession(ctx.getUserSession(), failed);
                 }
-            });
+            }));
             ChatResponse pending = new ChatResponse("Processing request");
             pending.setRequestId(ctx.getRequestId());
             pending.setStatusCode(Status.PROCESSING);
@@ -519,21 +576,19 @@ public class KnowledgeGraphBuilder {
     }
 
     private Flux<String> streamHistoryFollowup(ChatRequest request, String input) {
-        // Decide whether history is sufficient before emitting any follow-up content.
-        return Mono.fromCallable(() -> {
-            ExecutionContext ctx = initializeContext(request);
-            String answer = tryHistoryAnswer(ctx, input);
-            if (answer == null) {
-                ExecutionContext routed = prepareHistoryFallback(ctx, input);
-                if (routed != null) {
-                    return streamResponse(routed);
-                }
-                answer = FOLLOWUP_CLARIFICATION;
+        // streamTurn already runs this preparation on boundedElastic.
+        ExecutionContext ctx = initializeContext(request);
+        String answer = tryHistoryAnswer(ctx, input);
+        if (answer == null) {
+            ExecutionContext routed = prepareHistoryFallback(ctx, input);
+            if (routed != null) {
+                return streamResponse(routed);
             }
-            ctx.setUserSession(createTurn(request));
-            sessionManager.updateUserSession(ctx.getUserSession(), answer, Status.SUCCESS);
-            return Flux.just(streamEnvelope(ctx, request, "content", "followup", "", answer, 1, null));
-        }).subscribeOn(Schedulers.boundedElastic()).flatMapMany(stream -> stream);
+            answer = FOLLOWUP_CLARIFICATION;
+        }
+        ctx.setUserSession(createTurn(request));
+        sessionManager.updateUserSession(ctx.getUserSession(), answer, Status.SUCCESS);
+        return Flux.just(streamEnvelope(ctx, request, "content", "followup", "", answer, 1, null));
     }
 
     private ExecutionContext prepareHistoryFallback(ExecutionContext ctx, String input) {
@@ -542,7 +597,7 @@ public class KnowledgeGraphBuilder {
             return null;
         }
         ChatRequest request = ctx.getRequest();
-        Knowledge knowledge = requireMatchingKnowledge(question, request.getVariables());
+        KnowledgeRoute route = requireMatchingKnowledge(question, request.getVariables(), request);
         // Keep the original request for session history; execute with the resolved question.
         ctx.setUsersQuery(question);
         ctx.put("userprompt", question);
@@ -550,7 +605,7 @@ public class KnowledgeGraphBuilder {
         if (ctx.getUserSession() == null) {
             ctx.setUserSession(createTurn(request));
         }
-        return setParameters(assignKnowledge(ctx, knowledge));
+        return setParameters(assignRoutedKnowledge(ctx, route));
     }
 
     private String resolveFollowupQuestion(ExecutionContext ctx, String input) {
@@ -849,13 +904,19 @@ public class KnowledgeGraphBuilder {
         response.setMessage("Processing request");
         response.setRequestId(ctx.getRequestId());
         response.setStatusCode(Status.PROCESSING);
-        executorService.submit(() -> {
-            process(ctx);
-        });
+        executorService.submit(MdcTask.capture(() -> process(ctx)));
         return response;
     }
 
     private ChatResponse process(ExecutionContext ctx) {
+        RequestTokenUsage current = RequestTokenUsage.current();
+        if (current != null && (ctx.getRequestId() == null || current.isBoundTo(ctx.getRequestId()))) {
+            return processScoped(ctx);
+        }
+        return RequestTokenUsage.with(new RequestTokenUsage(sessionManager, ctx.getRequestId()), () -> processScoped(ctx));
+    }
+
+    private ChatResponse processScoped(ExecutionContext ctx) {
 
         Knowledge knowledge = ctx.getKnowledge();
         IStep step =  knowledgeExecuterFactory.getExecuter(knowledge);
@@ -863,8 +924,11 @@ public class KnowledgeGraphBuilder {
         if (step == null) {
             response = invalidRequestHandler(ctx);
         } else {
+            String previousTraceId = MDC.get(Constants.LOGGER_TRACE_ID);
             try {
-                MDC.put(Constants.LOGGER_TRACE_ID, ctx.getRequestId());
+                if (ctx.getRequestId() != null) {
+                    MDC.put(Constants.LOGGER_TRACE_ID, ctx.getRequestId());
+                }
                 logger.info("Processing request for requestId: {}", ctx.getRequestId());
                 response = processRequest(ctx, knowledge, step);
                 logger.info("Response {}", response.getMessage());
@@ -885,7 +949,11 @@ public class KnowledgeGraphBuilder {
                 }
             } finally {
                 logger.info("request processing completed for requestId: {}", ctx.getRequestId());
-                MDC.clear();
+                if (previousTraceId == null) {
+                    MDC.remove(Constants.LOGGER_TRACE_ID);
+                } else {
+                    MDC.put(Constants.LOGGER_TRACE_ID, previousTraceId);
+                }
             }
 
         }
@@ -898,6 +966,15 @@ public class KnowledgeGraphBuilder {
      * @return a Flux emitting response chunks
      */
     public Flux<String> streamResponse(ExecutionContext ctx) {
+        RequestTokenUsage scope = RequestTokenUsage.current();
+        String requestId = ctx.getRequestId();
+        if (scope == null || requestId != null && !scope.isBoundTo(requestId)) {
+            scope = new RequestTokenUsage(sessionManager, requestId);
+        }
+        return scope.propagate(RequestTokenUsage.with(scope, () -> streamResponseScoped(ctx)));
+    }
+
+    private Flux<String> streamResponseScoped(ExecutionContext ctx) {
 
 		Knowledge knowledge = ctx.getKnowledge();
 		IStep step =  knowledgeExecuterFactory.getExecuter(knowledge);
@@ -980,6 +1057,12 @@ public class KnowledgeGraphBuilder {
      * @return a Flux emitting follow-up response chunks
      */
 	 public Flux<String> streamFollowupResponse(String requestId, String query) {
+         RequestTokenUsage scope = new RequestTokenUsage(sessionManager, requestId);
+         return scope.propagate(RequestTokenUsage.with(scope, () -> streamLegacyFollowup(requestId, query)));
+     }
+
+     private Flux<String> streamLegacyFollowup(String requestId, String query) {
+         logChatStart("followup_stream", requestId);
          String normalizedQuery = normalizeFollowupQuery(query);
          if (requestId == null || requestId.isEmpty() || normalizedQuery == null || normalizedQuery.isEmpty()) {
              	throw new RuntimeException(FOLLOWUP_INPUT_REQUIRED_MESSAGE);
@@ -994,6 +1077,7 @@ public class KnowledgeGraphBuilder {
 	        if (!s.getStatus().equals(Status.SUCCESS) || steps == null || steps.isEmpty() || s.getKnowldgeName() == null) {
             	throw new RuntimeException(FOLLOWUP_CAPABILITY_MESSAGE);
 	        } else {
+                logChatRoute("followup", requestId, ctx.getRequestId(), null);
             	FollowupContextData followupContext = buildFollowupContext(s, steps);
             	String clarification = getClarificationIfNeeded(normalizedQuery, followupContext, ctx);
             	sessionManager.saveRequestDetails(ctx.getRequestId(), Status.FOLLOWUP + "-" + normalizedQuery.hashCode(), "");
@@ -1030,6 +1114,12 @@ public class KnowledgeGraphBuilder {
      * error message.
      */
     public ChatResponse getFollowupResponse(String requestId, String query) {
+        return RequestTokenUsage.with(new RequestTokenUsage(sessionManager, requestId),
+            () -> getLegacyFollowup(requestId, query));
+        }
+
+        private ChatResponse getLegacyFollowup(String requestId, String query) {
+        logChatStart("followup_response", requestId);
         ChatResponse response = new ChatResponse();
         String normalizedQuery = normalizeFollowupQuery(query);
         if (requestId == null || requestId.isEmpty() || normalizedQuery == null || normalizedQuery.isEmpty()) {
@@ -1047,6 +1137,7 @@ public class KnowledgeGraphBuilder {
         if (!s.getStatus().equals(Status.SUCCESS) || steps == null || steps.isEmpty() || s.getKnowldgeName() == null) {
             response.setMessage(FOLLOWUP_CAPABILITY_MESSAGE);
         } else {
+            logChatRoute("followup", requestId, ctx.getRequestId(), null);
             FollowupContextData followupContext = buildFollowupContext(s, steps);
             String clarification = getClarificationIfNeeded(normalizedQuery, followupContext, ctx);
             if (clarification != null) {
@@ -1064,9 +1155,8 @@ public class KnowledgeGraphBuilder {
             response.setMessage("Processing request");
             response.setRequestId(ctx.getRequestId());
             response.setStatusCode(Status.PROCESSING);
-            executorService.submit(() -> {
-                updateSessionAndPrompt(normalizedQuery, ctx, followupContext, response);
-            });
+            executorService.submit(MdcTask.capture(() ->
+                    updateSessionAndPrompt(normalizedQuery, ctx, followupContext, response)));
 
             return response;
 
@@ -1230,6 +1320,7 @@ public class KnowledgeGraphBuilder {
      * @return resumed workflow response, or an error response if no paused workflow exists
      */
     public ChatResponse resumePausedWorkflow(String pausedRequestId, String userInput) {
+        logChatStart("resume", pausedRequestId);
         if (pausedRequestId == null || pausedRequestId.isBlank()) {
             ChatResponse response = new ChatResponse();
             response.setStatusCode(Status.ERROR);
@@ -1237,7 +1328,7 @@ public class KnowledgeGraphBuilder {
             return response;
         }
 
-        ExecutionContext ctx = buildResumeExecutionContext(null, pausedRequestId, userInput);
+        ExecutionContext ctx = routePendingInput(null, pausedRequestId, userInput);
         if (ctx == null) {
             ChatResponse response = new ChatResponse();
             response.setRequestId(pausedRequestId);
@@ -1249,7 +1340,7 @@ public class KnowledgeGraphBuilder {
     }
 
     private ChatResponse resumePendingRequest(ChatRequest request, String pausedRequestId) {
-        ExecutionContext ctx = buildResumeExecutionContext(request, pausedRequestId, request.getQuery());
+        ExecutionContext ctx = routePendingInput(request, pausedRequestId, request.getQuery());
         if (ctx == null) {
             return buildResumeUnavailableResponse(pausedRequestId);
         }
@@ -1258,13 +1349,21 @@ public class KnowledgeGraphBuilder {
 
     private Flux<String> streamResumePendingRequest(ChatRequest request, String pausedRequestId) {
         return Flux.defer(() -> {
-            ExecutionContext ctx = buildResumeExecutionContext(request, pausedRequestId, request.getQuery());
+            ExecutionContext ctx = routePendingInput(request, pausedRequestId, request.getQuery());
             if (ctx == null) {
                 return Flux.just(streamEnvelope(null, request, "error", "resume",
                         buildResumeUnavailableResponse(pausedRequestId).getMessage(), null, 1, null));
             }
             return streamResponse(ctx);
         });
+    }
+
+    private ExecutionContext routePendingInput(ChatRequest request, String pausedRequestId, String answer) {
+        ExecutionContext ctx = buildResumeExecutionContext(request, pausedRequestId, answer);
+        logChatRoute(ctx == null ? "human_input_unavailable" : "human_input_resume",
+                request == null ? pausedRequestId : request.getConversationId(),
+                pausedRequestId, ctx == null ? null : ctx.getKnowledge());
+        return ctx;
     }
 
     private ExecutionContext buildResumeExecutionContext(ChatRequest request, String pausedRequestId, String answer) {
@@ -1396,7 +1495,7 @@ public class KnowledgeGraphBuilder {
         }
 
         if (hasPredefinedKnowledgeMatch(shortQuery, ctx)) {
-            logger.info("Skipping clarification because query has predefined knowledge match: {}", shortQuery);
+            logger.debug("Skipping clarification because the follow-up matches predefined knowledge");
             return null;
         }
 
@@ -1742,128 +1841,117 @@ public class KnowledgeGraphBuilder {
      * is found
      */
     private Knowledge matchKnowledge(String question, JsonNode params) {
-        Knowledge matched = matchRegisteredKnowledge(question, params);
-        if (matched == null && question != null && question.startsWith("Key:") && knowledgeBaserepo.requiresLiveStatusChecks()) {
-            return null;
-        }
-        return matched != null ? matched : matchFallbackOrDefaultKnowledge(question);
+        KnowledgeRoute route = selectKnowledgeRoute(question, params);
+        return route == null ? null : route.knowledge();
     }
 
-    private Knowledge matchFallbackOrDefaultKnowledge(String question) {
+    private record KnowledgeRoute(String name, Knowledge knowledge) {
+    }
+
+    private KnowledgeRoute selectKnowledgeRoute(String question, JsonNode params) {
+        Knowledge matched = matchRegisteredKnowledge(question, params);
+        if (matched == null && question != null && question.startsWith("Key:")) {
+            return null;
+        }
+        return matched != null ? new KnowledgeRoute("predefined_knowledge", matched) : matchFallbackOrDefaultKnowledge(question);
+    }
+
+    private KnowledgeRoute matchFallbackOrDefaultKnowledge(String question) {
         if (question == null || question.isBlank()) {
             return null;
         }
         if (!symphonyConfig.isAutonomous()) {
             var defaults = symphonyConfig.getDefaultKnowledge();
-            return defaults.isEmpty() ? null : AgenticPlanner.defaultKnowledge(defaults);
+            return defaults.isEmpty() ? null : new KnowledgeRoute("configured_default", AgenticPlanner.defaultKnowledge(defaults));
         }
         Knowledge agenticKnowledge = new Knowledge();
         agenticKnowledge.setType(QueryType.AGENTIC);
         agenticKnowledge.setName("dynamic-agentic");
         agenticKnowledge.setSystemPrompt("Find the appropriate agents and approach to handle the user query. If no agent is suitable, respond with 'Unable to handle the request'.");
-        return agenticKnowledge;
+        return new KnowledgeRoute("autonomous_agentic", agenticKnowledge);
     }
 
     private Knowledge matchRegisteredKnowledge(String question, JsonNode params) {
-        Map<String, String> knowledgeDescCache = new HashMap<>();
-        String parameters = params == null ? "{}" : params.toString();
-        try {
-            if(question==null || question.isBlank())
-                return null;
-            if(question.startsWith("Key:"))
-            {
-                String key = question.substring(4).trim();
-                Knowledge knowledge = knowledgeBaserepo.GetByName(key);
-                if(knowledge!=null)
-                {
-                    logger.debug("Direct knowledge match found for key {}", key);
-                    return knowledge;
-                }
-                if (knowledgeBaserepo.requiresLiveStatusChecks()) return null;
-            }
-            long now = System.currentTimeMillis();
-            String jsonString;
-            boolean cacheRefreshed = false;
-            boolean live = knowledgeBaserepo.requiresLiveStatusChecks();
-            if (live) {
-                synchronized (this) {
-                    knowledgeDescCache = knowledgeBaserepo.getActiveKnowledgeDescriptions();
-                    if (vectorMatcher != null && !knowledgeDescCache.equals(liveVectorCatalog)) {
-                        vectorMatcher.refreshIndex(knowledgeDescCache);
-                        liveVectorCatalog = new HashMap<>(knowledgeDescCache);
-                    }
-                }
-                if (knowledgeDescCache.isEmpty()) return null;
-                jsonString = objectMapper.writeValueAsString(knowledgeDescCache);
-            } else {
-                synchronized (cacheLock) {
-                    if (knowledgeDescJsonCache == null || now - knowledgeDescCacheTimestamp > symphonyConfig.getCacheTtlMs()) {
-                        knowledgeDescCache = knowledgeBaserepo.getActiveKnowledgeDescriptions();
-                        knowledgeDescJsonCache = objectMapper.writeValueAsString(knowledgeDescCache);
-                        knowledgeDescCacheTimestamp = now;
-                        cacheRefreshed = true;
-                    }
-                    jsonString = knowledgeDescJsonCache;
-                }
-            }
-            // Refresh vector index when knowledge cache refreshes
-            if (cacheRefreshed && vectorMatcher != null) {
-                vectorMatcher.refreshIndex(knowledgeDescCache);
-            }
-            // Try vector-based intent matching first (avoids LLM call)
-            if (vectorMatcher != null) {
-                List<InMemoryVectorIntentMatcher.MatchResult> vectorMatches = vectorMatcher.findMatches(question);
-                if (!vectorMatches.isEmpty()) {
-                    for (InMemoryVectorIntentMatcher.MatchResult match : vectorMatches) {
-                        if (live && !knowledgeDescCache.containsKey(match.getKnowledgeName())) continue;
-                        Knowledge knowledge = knowledgeBaserepo.GetByName(match.getKnowledgeName());
-                        if (knowledge != null) {
-                            if (vectorMatches.size() > 1 && knowledge.getParams() != null && params != null) {
-                                String matchPrompt = fileContentProvider.prepareMatchParamsPrompt(
-                                        knowledge.getParams(), params.toString(), question);
-                                String isMatch = openAI.evaluatePrompt(matchPrompt);
-                                if ("YES".equalsIgnoreCase(isMatch)) {
-                                    logger.info("Vector intent match validated: {} (score: {})",
-                                            match.getKnowledgeName(), String.format("%.3f", match.getScore()));
-                                    return knowledge;
-                                }
-                            } else {
-                                logger.info("Vector intent match: {} (score: {})",
-                                        match.getKnowledgeName(), String.format("%.3f", match.getScore()));
-                                return knowledge;
-                            }
-                        }
-                    }
-                    logger.debug("Vector matches not validated against params, falling back to LLM matching");
-                }
-            }
-            String prompt = fileContentProvider.prepareMatchKnowledgePrompt(jsonString, question, parameters);
-            String response = openAI.evaluatePrompt(prompt);
-            String responseText = response == null ? "" : response.trim();
-            String[] matches = responseText.split(",");
-            if (responseText.isEmpty() || Status.NONE.equalsIgnoreCase(responseText) || matches.length >= 5) {
-                return null;
-            }
-            for (String match : matches) {
-                if (match.isBlank() || live && !knowledgeDescCache.containsKey(match.trim())) {
-                    continue;
-                }
-                Knowledge knowledge = knowledgeBaserepo.GetByName(match.trim());
-                if (knowledge == null) {
-                    continue;
-                }
-                if (knowledge.getParams() == null || knowledge.getParams().isBlank() || params == null || params.isEmpty()) {
-                    return knowledge;
-                }
-                prompt = fileContentProvider.prepareMatchParamsPrompt(knowledge.getParams(), parameters, question);
-                if ("YES".equalsIgnoreCase(openAI.evaluatePrompt(prompt))) {
-                    return knowledge;
-                }
-            }
-        } catch (JsonProcessingException e) {
-            logger.warn("Exception in matchKnowledge", e);
+        if (question == null || question.isBlank()) {
+            return null;
         }
-        return null;
+        if (question.startsWith("Key:")) {
+            return findActiveKnowledge(question.substring(4).trim());
+        }
+
+        Map<String, String> descriptions = loadActiveDescriptions();
+        if (descriptions.isEmpty()) {
+            return null;
+        }
+        String parameters = params == null ? "{}" : params.toString();
+        if (vectorMatcher != null) {
+            List<String> names = vectorMatcher.findMatches(question).stream()
+                    .map(match -> match.getKnowledgeName()).toList();
+            Knowledge matched = selectRegisteredMatch(names, descriptions, question, parameters);
+            if (matched != null) {
+                logger.atInfo().addArgument(() -> matched.getName()).log("Vector intent match: {}");
+                return matched;
+            }
+        }
+        return matchRegisteredWithModel(question, parameters, descriptions);
+    }
+
+    private synchronized Map<String, String> loadActiveDescriptions() {
+        Map<String, String> descriptions = knowledgeBaserepo.getActiveKnowledgeDescriptions();
+        if (vectorMatcher != null && !descriptions.equals(liveVectorCatalog)) {
+            vectorMatcher.refreshIndex(descriptions);
+            liveVectorCatalog = new HashMap<>(descriptions);
+        }
+        return descriptions;
+    }
+
+    private Knowledge matchRegisteredWithModel(String question, String parameters, Map<String, String> descriptions) {
+        try {
+            String prompt = fileContentProvider.prepareMatchKnowledgePrompt(
+                    objectMapper.writeValueAsString(descriptions), question, parameters);
+            String response = openAI.evaluatePrompt(prompt);
+            if (response == null || response.isBlank() || Status.NONE.equalsIgnoreCase(response.strip())) {
+                return null;
+            }
+            List<String> names = Arrays.stream(response.split(","))
+                    .map(name -> name.strip()).filter(name -> !name.isEmpty()).distinct().toList();
+            return names.size() >= 5 ? null : selectRegisteredMatch(names, descriptions, question, parameters);
+        } catch (JsonProcessingException e) {
+            logger.warn("Unable to serialize active knowledge descriptions", e);
+            return null;
+        }
+    }
+
+    private Knowledge findActiveKnowledge(String name) {
+        Knowledge knowledge = knowledgeBaserepo.GetByName(name);
+        return knowledge != null && knowledge.isActive() ? knowledge : null;
+    }
+
+    private Knowledge selectRegisteredMatch(List<String> rankedNames, Map<String, String> descriptions,
+            String question, String parameters) {
+        List<Knowledge> candidates = rankedNames.stream().distinct().filter(descriptions::containsKey)
+                .map(this::findActiveKnowledge).filter(java.util.Objects::nonNull).toList();
+        if (candidates.size() <= 1) {
+            return candidates.isEmpty() ? null : candidates.get(0);
+        }
+
+        // Keep the original ranking among compatible matches; prefer a validated definition over no definition.
+        Knowledge withoutDefinition = null;
+        for (Knowledge candidate : candidates) {
+            String definition = candidate.getParams();
+            if (definition == null || definition.isBlank()) {
+                if (withoutDefinition == null) {
+                    withoutDefinition = candidate;
+                }
+                continue;
+            }
+            String prompt = fileContentProvider.prepareMatchParamsPrompt(definition, parameters, question);
+            String response = openAI.evaluatePrompt(prompt);
+            if (response != null && "YES".equalsIgnoreCase(response.strip())) {
+                return candidate;
+            }
+        }
+        return withoutDefinition;
     }
 
     private static final Map<String, String> parameterTranslationMap = new HashMap<>();
@@ -1877,15 +1965,44 @@ public class KnowledgeGraphBuilder {
      * @throws Exception if any step fails
      */
     public ExecutionContext prepareContext(ChatRequest request) throws Exception {
-        Knowledge knowledge = requireMatchingKnowledge(request.getQuery(), request.getVariables());
-        return setParameters(assignKnowledge(createContext(request), knowledge));
+        if (RequestTokenUsage.current() != null) return prepareTurn(request);
+        return RequestTokenUsage.with(new RequestTokenUsage(sessionManager, null), () -> {
+            try {
+                return prepareTurn(request);
+            } catch (RuntimeException ex) {
+                saveUnboundFailedTurn(request, ex);
+                throw ex;
+            }
+        });
     }
 
-    private Knowledge requireMatchingKnowledge(String question, JsonNode variables) {
-        Knowledge knowledge = matchKnowledge(question, variables);
-        if (knowledge == null) {
+    private ExecutionContext prepareTurn(ChatRequest request) {
+        KnowledgeRoute route = requireMatchingKnowledge(request.getQuery(), request.getVariables(), request);
+        return setParameters(assignRoutedKnowledge(createContext(request), route));
+    }
+
+    /**
+     * Prepares an explicitly configured workflow without routing the user's text.
+     * The caller must select the knowledge from trusted configuration, not user input.
+     *
+     * @param request the chat request
+     * @param knowledge the preselected executable knowledge
+     * @return the prepared execution context
+     */
+    public ExecutionContext prepareConfiguredContext(ChatRequest request, Knowledge knowledge) {
+        if (knowledge == null || !(knowledge.isActive() || "S".equals(knowledge.getStatus()))) {
+            throw new IllegalStateException("Configured knowledge is not executable");
+        }
+        return RequestTokenUsage.with(new RequestTokenUsage(sessionManager, null),
+            () -> setParameters(assignRoutedKnowledge(createContext(request), new KnowledgeRoute("configured_workflow", knowledge))));
+    }
+
+    private KnowledgeRoute requireMatchingKnowledge(String question, JsonNode variables, ChatRequest request) {
+        KnowledgeRoute route = selectKnowledgeRoute(question, variables);
+        if (route == null) {
+            logChatRoute("no_match", request == null ? null : request.getConversationId(), null, null);
             throw new IllegalStateException("No matching knowledge found");
         }
-        return knowledge;
+        return route;
     }
 }

@@ -104,7 +104,9 @@ public class WebSearchStep extends BaseStep {
             request.put("tool_choice", "required");
             request.putArray("tools").addObject().put("type", "web_search");
 
-            JsonNode response = authorization().flatMap(auth -> client.post().uri(endpoint)
+            JsonNode response = null;
+            try {
+                response = authorization().flatMap(auth -> client.post().uri(endpoint)
                     .headers(headers -> headers.addAll(auth))
                     .contentType(MediaType.APPLICATION_JSON)
                     .accept(MediaType.APPLICATION_JSON)
@@ -113,7 +115,12 @@ public class WebSearchStep extends BaseStep {
                             ? reply.bodyToMono(JsonNode.class)
                             : Mono.error(new SearchFailure("Foundry Web Search returned HTTP "
                                     + reply.statusCode().value() + "."))))
-                    .timeout(TIMEOUT).block();
+                        .timeout(TIMEOUT).block();
+                    } finally {
+                    JsonNode usage = response == null ? null : response.path("usage");
+                    org.symphonykernel.ai.RequestTokenUsage.recordChat(tokenCount(usage, "input_tokens"),
+                        tokenCount(usage, "output_tokens"), tokenCount(usage, "total_tokens"));
+                    }
             data.add(parseResult(query, response));
             saveStepData(ctx, data);
         } catch (SearchFailure ex) {
@@ -132,6 +139,12 @@ public class WebSearchStep extends BaseStep {
         // Wait for the complete answer so sources are delivered with the text in one payload.
         return Mono.fromCallable(() -> getResponse(ctx).getData().toString())
                 .subscribeOn(Schedulers.boundedElastic()).flux();
+    }
+
+    private static Long tokenCount(JsonNode usage, String field) {
+        JsonNode value = usage == null ? null : usage.get(field);
+        return value != null && value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0
+                ? value.longValue() : null;
     }
 
     private Mono<HttpHeaders> authorization() {

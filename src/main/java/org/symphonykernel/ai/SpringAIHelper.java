@@ -3,6 +3,7 @@ package org.symphonykernel.ai;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
@@ -14,7 +15,9 @@ import org.springframework.ai.chat.client.ChatClient.ChatClientRequestSpec;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.content.Media;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +33,8 @@ import org.symphonykernel.config.AzureOpenAIConnectionProperties;
 import org.symphonykernel.core.IAIClient;
 
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * SpringAI implementation of the AI client interface.
@@ -107,47 +112,66 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
 
     private String callLLM(LLMRequest request) {
         ChatClientRequestSpec client = getClient(request, false);
-        var response = client.call().chatResponse();
-        logTokenUsage(response, request);
-        if (response.getResult() != null
-                && response.getResult().getOutput() != null
-                && response.getResult().getOutput().getText() != null) {
-            return response.getResult().getOutput().getText();
-        }
-        return "";
-
+        return responseText(callAndRecord(client, request));
     }
 
     private Flux<String> callLLMAsync(LLMRequest request) {
-        ChatClientRequestSpec client = getClient(request, true);
-        AtomicReference<org.springframework.ai.chat.model.ChatResponse> usageResponse = new AtomicReference<>();
-        return client.stream().chatResponse()
-                .doOnNext(chatResponse -> {
-                    if (chatResponse != null && chatResponse.getMetadata() != null) {
-                        var usage = chatResponse.getMetadata().getUsage();
-                        if (usage != null && usage.getTotalTokens() > 0) {
-                            usageResponse.set(chatResponse);
-                        }
-                    }
-                })
-                .doOnComplete(() -> {
-                    var response = usageResponse.get();
-                    if (response != null) {
-                        logTokenUsage(response, request);
-                    }
-                })
-                .map(chatResponse -> {
-                    if (chatResponse.getResult() != null
-                            && chatResponse.getResult().getOutput() != null
-                            && chatResponse.getResult().getOutput().getText() != null) {
-                        return chatResponse.getResult().getOutput().getText();
-                    }
-                    return "";
-                })
-                .filter(text -> !text.isEmpty());
+        return Flux.defer(() -> {
+            RequestTokenUsage scope = RequestTokenUsage.current();
+            ChatClientRequestSpec client = getClient(request, true);
+            AtomicReference<ChatResponse> latest = new AtomicReference<>();
+            AtomicBoolean recorded = new AtomicBoolean();
+            var stream = client.stream().chatResponse()
+                    .doOnNext(response -> {
+                        if (RequestTokenUsage.hasChatCounts(usage(response))) latest.set(response);
+                    });
+            if (scope != null) {
+                stream = stream.publishOn(Schedulers.boundedElastic())
+                        .doOnError(error -> {
+                            if (recorded.compareAndSet(false, true)) scope.chat(usage(latest.get()), true);
+                        })
+                        .doOnCancel(() -> {
+                            if (recorded.compareAndSet(false, true)) {
+                                Schedulers.boundedElastic().schedule(() -> scope.chat(usage(latest.get()), true));
+                            }
+                        });
+            }
+            return stream.doOnComplete(() -> {
+                ChatResponse response = latest.get();
+                if (scope != null && recorded.compareAndSet(false, true)) scope.chat(usage(response), hasTools(request));
+                logTokenUsage(response, request);
+            }).map(SpringAIHelper::responseText).filter(text -> !text.isEmpty());
+        });
     }
 
-    private void logTokenUsage(org.springframework.ai.chat.model.ChatResponse chatResponse, LLMRequest request) {
+    private ChatResponse callAndRecord(ChatClientRequestSpec client, LLMRequest request) {
+        ChatResponse response = null;
+        try {
+            response = client.call().chatResponse();
+            logTokenUsage(response, request);
+            return response;
+        } finally {
+            RequestTokenUsage scope = RequestTokenUsage.current();
+            if (scope != null) scope.chat(usage(response), hasTools(request));
+        }
+    }
+
+    private static boolean hasTools(LLMRequest request) {
+        // Spring AI can execute additional model turns internally for tool calls.
+        return request != null && request.getTools() != null && request.getTools().length > 0;
+    }
+
+    private static Usage usage(ChatResponse response) {
+        return response == null || response.getMetadata() == null ? null : response.getMetadata().getUsage();
+    }
+
+    private static String responseText(ChatResponse response) {
+        if (response == null || response.getResult() == null || response.getResult().getOutput() == null) return "";
+        String text = response.getResult().getOutput().getText();
+        return text == null ? "" : text;
+    }
+
+    private void logTokenUsage(ChatResponse chatResponse, LLMRequest request) {
         if (chatResponse == null || chatResponse.getMetadata() == null) {
             return;
         }
@@ -166,7 +190,15 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
     }
     @Override
     public Flux<String> streamExecute(LLMRequest request) {
-        return (Flux<String>) processPromptString(request, this::callLLMAsync);
+        RequestTokenUsage scope = RequestTokenUsage.current();
+        Flux<String> stream = Flux.defer(() -> {
+            if (requiresPromptAggregation(request)) {
+                // Split/chunk aggregation combines text, not publishers.
+                return Mono.fromCallable(() -> execute(request)).subscribeOn(Schedulers.boundedElastic()).flux();
+            }
+            return processPromptString(request, this::callLLMAsync);
+        });
+        return scope == null ? stream : scope.propagate(stream);
     }
 
     private Prompt createPrompt(String systemPrompt, String userInput, String model, boolean streaming) {
@@ -251,7 +283,7 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
         Double temperature = conProperties.getTemperature(modelName);       
         var builder = AzureOpenAiChatOptions.builder().deploymentName(modelName);
 
-        if (streaming && logPromptEnabled) {
+        if (streaming && (logPromptEnabled || RequestTokenUsage.current() != null)) {
             builder.streamUsage(true);
         }
         
@@ -311,7 +343,7 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
 
         Prompt imagePrompt = new Prompt(userMessage, resolveOptionsForAzureOpenAi(DEFAULT_MODEL, false));
         var client = getClient(imagePrompt, null);
-        return client.call().content();
+        return responseText(callAndRecord(client, null));
     }
 
     @Override
@@ -324,7 +356,7 @@ public class SpringAIHelper extends AIClientBase implements IAIClient {
         var messages = List.<Message>of(new SystemMessage(systemMessage), userMessage);
         var options = "anthropic".equalsIgnoreCase(conProperties.getProvider(modelName))
                 ? resolveOptionsForAnthropic(modelName) : resolveOptionsForAzureOpenAi(modelName, false);
-        return getClient(new Prompt(messages, options), null).call().content();
+        return responseText(callAndRecord(getClient(new Prompt(messages, options), null), null));
     }
 
 }

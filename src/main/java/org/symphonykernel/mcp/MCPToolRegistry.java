@@ -67,7 +67,7 @@ public class MCPToolRegistry {
             String description = entry.getValue();
             try {
                 Knowledge kb = knowledgeBase.GetByName(name);
-                if (kb != null) {
+                if (kb != null && kb.isActive()) {
                     MCPToolDescriptor descriptor = buildToolDescriptor(kb, description);
                     toolRegistry.put(name, descriptor);
                 }
@@ -108,18 +108,27 @@ public class MCPToolRegistry {
         if (external != null && external.available().getAsBoolean()) {
             return external.descriptor();
         }
-        if (knowledgeBase.requiresLiveStatusChecks()) {
-            Knowledge kb = knowledgeBase.GetByName(name);
-            MCPToolDescriptor cached = toolRegistry.get(name);
-            return kb == null ? null : buildToolDescriptor(kb, cached == null ? kb.getDesc() : cached.getDescription());
+        return localTool(name, false);
+    }
+
+    /** Resolves local Knowledge without letting a discovered MCP tool shadow it. */
+    public MCPToolDescriptor getLocalTool(String name) {
+        return localTool(name, true);
+    }
+
+    private MCPToolDescriptor localTool(String name, boolean includeStepOnly) {
+        Knowledge kb = knowledgeBase.GetByName(name);
+        if (kb == null || !(kb.isActive() || includeStepOnly && "S".equals(kb.getStatus()))) {
+            return null;
         }
-        return toolRegistry.get(name);
+        MCPToolDescriptor cached = toolRegistry.get(name);
+        return buildToolDescriptor(kb, !kb.isActive() || cached == null ? kb.getDesc() : cached.getDescription());
     }
 
     /** Resolves a step-only entry after an exact configured grant has been established. */
     public MCPToolDescriptor getStepOnlyTool(String name) {
-        Knowledge kb = knowledgeBase.getStepOnlyByName(name);
-        return kb == null ? null : buildToolDescriptor(kb, kb.getDesc());
+        Knowledge kb = knowledgeBase.GetByName(name);
+        return kb == null || !"S".equals(kb.getStatus()) ? null : buildToolDescriptor(kb, kb.getDesc());
     }
 
     /**
@@ -129,19 +138,15 @@ public class MCPToolRegistry {
      */
     public Map<String, MCPToolDescriptor> getRegistry() {
         Map<String, MCPToolDescriptor> available = new HashMap<>();
-        if (knowledgeBase.requiresLiveStatusChecks()) {
-            Map<String, String> active = activeDescriptions();
-            toolRegistry.keySet().removeIf(name -> !active.containsKey(name));
-            active.forEach((name, description) -> {
-                MCPToolDescriptor descriptor = toolRegistry.computeIfAbsent(name, key -> {
-                    Knowledge kb = knowledgeBase.GetByName(key);
-                    return kb == null ? null : buildToolDescriptor(kb, description);
-                });
-                if (descriptor != null) available.put(name, descriptor);
+        Map<String, String> active = activeDescriptions();
+        toolRegistry.keySet().removeIf(name -> !active.containsKey(name));
+        active.forEach((name, description) -> {
+            MCPToolDescriptor descriptor = toolRegistry.computeIfAbsent(name, key -> {
+                Knowledge kb = knowledgeBase.GetByName(key);
+                return kb == null || !kb.isActive() ? null : buildToolDescriptor(kb, description);
             });
-        } else {
-            available.putAll(toolRegistry);
-        }
+            if (descriptor != null) available.put(name, descriptor);
+        });
         Map<BooleanSupplier, Boolean> serverAvailability = new HashMap<>();
         externalTools.forEach((name, external) -> {
             if (serverAvailability.computeIfAbsent(external.available(), check -> check.getAsBoolean())) {

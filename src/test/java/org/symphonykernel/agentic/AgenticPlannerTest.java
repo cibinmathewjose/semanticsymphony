@@ -93,16 +93,19 @@ class AgenticPlannerTest {
         declaredWriter.setReadOnlyHint(false);
         when(registry.listTools()).thenReturn(List.of(descriptor, nested, writer, declaredWriter));
         when(registry.getTool("lookup")).thenReturn(descriptor);
+        when(registry.getTool("nested")).thenReturn(nested);
+        when(registry.getTool("writer")).thenReturn(writer);
+        when(registry.getTool("declared-writer")).thenReturn(declaredWriter);
     }
 
     @AfterEach
     void shutdown() {
         planner.shutdown();
-        ReflectionTestUtils.setField(KnowledgeGraphBuilder.class, "knowledgeDescJsonCache", null);
     }
 
-    @Test
-    void stepOnlyToolRequiresAnExactAllowedToolsEntry() {
+    @ParameterizedTest
+    @ValueSource(strings = {"agent", "host", "default"})
+    void stepOnlyToolRequiresAnExactConfiguredGrant(String grant) {
         var descriptor = registry.getTool("lookup");
         when(registry.getTool("lookup")).thenReturn(null);
         when(registry.listTools()).thenReturn(List.of());
@@ -110,33 +113,74 @@ class AgenticPlannerTest {
         var lookup = new Knowledge();
         lookup.setName("lookup");
         lookup.setType(QueryType.TOOL);
-        when(knowledge.getStepOnlyByName("lookup")).thenReturn(lookup);
+        lookup.setStatus("S");
+        when(knowledge.GetByName("lookup")).thenReturn(lookup);
         when(factory.getExecuter(lookup)).thenReturn(tool);
         when(tool.getResponse(any())).thenReturn(new ChatResponse("{\"item\":7}"));
         when(ai.execute(any())).thenReturn(actions(LOOKUP));
 
-        assertThat(planner.execute(context("{\"allowedTools\":[\"look*\"]}")).getMessage()).contains("not allowed");
         assertThat(planner.execute(context("{\"systemPrompt\":\"Use lookup\"}")).getMessage()).contains("not allowed");
         verifyNoInteractions(tool);
 
         when(ai.execute(any())).thenReturn(actions(LOOKUP), "{\"isComplete\":true,\"finalAnswer\":\"done\"}");
-        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\"]}")).getMessage()).isEqualTo("done");
+        var ctx = context("{\"allowedTools\":[\"lookup\"]}");
+        if ("host".equals(grant)) {
+            ctx.getKnowledge().setData("{}");
+            ReflectionTestUtils.setField(planner, "readOnlyTools", "lookup");
+        } else if ("default".equals(grant)) {
+            ctx.setKnowledge(AgenticPlanner.defaultKnowledge(List.of("lookup")));
+            when(ai.execute(any())).thenReturn("done");
+        }
+        assertThat(planner.execute(ctx).getMessage()).isEqualTo("done");
         verify(tool).getResponse(any());
     }
 
     @Test
-    void wildcardDoesNotGrantLiveStepOnlyAccessAfterCatalogSelection() {
-        var descriptor = registry.getTool("lookup");
+    void disabledKnowledgeCannotRunAfterCatalogSelection() {
+        var entry = new Knowledge();
+        entry.setType(QueryType.TOOL);
+        when(knowledge.GetByName("lookup")).thenReturn(entry);
         when(ai.execute(any())).thenAnswer(call -> {
-            when(registry.getTool("lookup")).thenReturn(null);
-            when(registry.getStepOnlyTool("lookup")).thenReturn(descriptor);
+            entry.setStatus("D");
             return actions(LOOKUP);
         }).thenReturn("{\"isComplete\":true,\"finalAnswer\":\"done\"}");
 
-        planner.execute(context("{\"allowedTools\":[\"look*\"]}"));
+        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\"]}")).getMessage()).isEqualTo("done");
 
-        verify(registry, never()).getStepOnlyTool("lookup");
-        verifyNoInteractions(tool);
+        verifyNoInteractions(factory, tool);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" Références / Stock, Q4* ", "warehouse/stock", "*", "Stock\n<!section>"})
+    void exactLocalNamesWorkWithoutMcpDiscovery(String name) {
+        var mcp = mock(MCPClientService.class);
+        ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
+        var liveRegistry = new MCPToolRegistry();
+        ReflectionTestUtils.setField(liveRegistry, "knowledgeBase", knowledge);
+        ReflectionTestUtils.setField(liveRegistry, "objectMapper", mapper);
+        ReflectionTestUtils.setField(planner, "toolRegistry", liveRegistry);
+        liveRegistry.registerExternalTool(new MCPToolDescriptor("warehouse/stock", "Remote stock", Map.of(), "MCP_EXTERNAL"));
+        var entry = new Knowledge();
+        entry.setName(name);
+        entry.setDesc("Local stock");
+        entry.setType(QueryType.TOOL);
+        entry.setStatus("S");
+        when(knowledge.GetByName(name)).thenReturn(entry);
+        when(factory.getExecuter(entry)).thenReturn(tool);
+        when(tool.getResponse(any())).thenReturn(new ChatResponse("Local result"));
+        var config = mapper.createObjectNode();
+        config.putArray("allowedTools").add(name);
+        var action = mapper.createObjectNode().put("tool", name);
+        when(ai.execute(any())).thenAnswer(call -> {
+            LLMRequest request = call.getArgument(0);
+            assertThat(request.getUserPrompt()).contains("Local stock").doesNotContain("Remote stock", "<!section>");
+            return request.getUserPrompt().contains("Local result")
+                    ? "{\"isComplete\":true,\"finalAnswer\":\"done\"}" : actions(action.toString());
+        });
+
+        assertThat(planner.execute(context(config.toString())).getMessage()).isEqualTo("done");
+        verify(tool).getResponse(any());
+        verifyNoInteractions(mcp);
     }
 
     @Test
@@ -274,7 +318,7 @@ class AgenticPlannerTest {
     }
 
     @Test
-    void configuredPromptSelectsToolsOutsideAutonomousListWithoutGrantingChatMentions() {
+    void configuredAndFlowPromptsCannotAddToolsToTheHostList() {
         var ctx = context("{\"systemPrompt\":\"Call lookup.\"}");
         ctx.getKnowledge().setType(QueryType.AGENTIC);
         ctx.getKnowledge().setName("inventory-agent");
@@ -282,7 +326,7 @@ class AgenticPlannerTest {
         ReflectionTestUtils.setField(planner, "readOnlyTools", "writer");
         when(ai.execute(any())).thenAnswer(call -> {
             LLMRequest llm = call.getArgument(0);
-            assertThat(llm.getUserPrompt()).contains("lookup:").doesNotContain("writer:");
+            assertThat(llm.getUserPrompt()).contains("writer:").doesNotContain("lookup:");
             return "{\"isComplete\":true,\"finalAnswer\":\"ready\"}";
         });
         assertThat(planner.execute(ctx).getMessage()).isEqualTo("ready");
@@ -296,18 +340,18 @@ class AgenticPlannerTest {
     }
 
     @Test
-    void promptInferenceDoesNotOverrideExplicitListsOrExecutionGuards() {
+    void onlyExplicitGrantsAreCheckedAgainstExecutionGuards() {
         var ctx = context("{\"systemPrompt\":\"Call lookup.\",\"allowedTools\":[]}");
         ctx.getKnowledge().setType(QueryType.AGENTIC);
         ctx.getKnowledge().setName("inventory-agent");
         when(ai.execute(any())).thenReturn(actions(LOOKUP));
         assertThat(planner.execute(ctx).getMessage()).contains("not allowed");
 
-        ctx.getKnowledge().setData("{\"userPrompt\":\"Call lookup.\"}");
+        ctx.getKnowledge().setData("{\"allowedTools\":[\"lookup\"]}");
         planner.setWriteTools("lookup");
         assertThat(planner.execute(ctx).getMessage()).contains("not allowed or unavailable", "lookup");
 
-        ctx.getKnowledge().setData("{\"userPrompt\":\"Call nested.\"}");
+        ctx.getKnowledge().setData("{\"allowedTools\":[\"nested\"]}");
         assertThat(planner.execute(ctx).getMessage()).contains("not allowed or unavailable", "nested");
         verify(ai).execute(any());
         verifyNoInteractions(factory, tool);
@@ -361,8 +405,7 @@ class AgenticPlannerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void configuredAgentResumesOriginalFormulaQuestion(boolean streaming) throws Exception {
-        ReflectionTestUtils.setField(KnowledgeGraphBuilder.class, "knowledgeDescJsonCache", null);
+    void configuredAgentResumesOriginalFormulaQuestion(boolean streaming, CapturedOutput logs) throws Exception {
         String question = "What's the status of my formula?";
         var agent = new Knowledge();
         agent.setName("formula-agent");
@@ -509,6 +552,7 @@ class AgenticPlannerTest {
         verify(databaseStep).getResponse(any());
         assertThat(inputs.claimAnswer(saved, "duplicate")).isNull();
         assertThat(serialized.get()).isNull();
+        assertThat(logs.getAll()).contains("chat.route route=human_input_resume conversationId=none workflowRequestId=paused");
     }
 
     private static ChatRequest chat(String query, String user) {
@@ -591,7 +635,7 @@ class AgenticPlannerTest {
         var descriptor = new MCPToolDescriptor(name, "Create product", Map.of("type", "object",
             "properties", Map.of("market", Map.of("type", "string"))), "MCP_EXTERNAL");
         descriptor.setReadOnlyHint(false);
-        when(registry.listTools()).thenReturn(List.of(descriptor));
+        when(registry.getTool(name)).thenReturn(descriptor);
         when(mcp.approvalDestination(name)).thenReturn("configured-destination");
         String market = "large".equals(scenario) ? "EU" + "x".repeat(70_000) + "end-of-payload" : "EU";
         when(mcp.callApprovedTool(name, Map.of("market", market), "configured-destination"))
@@ -834,13 +878,13 @@ class AgenticPlannerTest {
         when(ai.execute(any())).thenReturn(actions("{\"tool\":\"lookup\",\"arguments\":{\"id\":8675309}}"),
                 "{\"isComplete\":true,\"finalAnswer\":\"No evidence\"}");
 
-        assertThat(planner.execute(context("{}")).getMessage()).isEqualTo("No evidence");
+        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\"]}")).getMessage()).isEqualTo("No evidence");
         assertThat(output.getAll()).contains("stage=dispatch", "Tool 'lookup' threw an exception.", "exceptionType=IllegalStateException")
                 .doesNotContain("private exception message sentinel", "8675309");
     }
 
     @Test
-    void discoversEligibleMcpToolsWithoutARestriction() {
+    void doesNotDiscoverOrInvokeMcpToolsWithoutAnExactGrant() {
         var mcp = mock(MCPClientService.class);
         ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
         var descriptor = new MCPToolDescriptor("warehouse/stock", "Stock lookup", Map.of(), "MCP_EXTERNAL");
@@ -855,6 +899,13 @@ class AgenticPlannerTest {
         when(mcp.callTool("warehouse/stock", Map.of())).thenReturn("Stock found");
         when(ai.execute(any())).thenReturn(actions("{\"tool\":\"warehouse/stock\"}"),
                 "{\"isComplete\":true,\"finalAnswer\":\"Found\"}");
+        assertThat(planner.execute(context("{}")).getMessage()).contains("not allowed");
+        verify(mcp, never()).listToolsForServer(any());
+        verify(mcp, never()).callTool(eq("warehouse/stock"), any());
+
+        ReflectionTestUtils.setField(planner, "readOnlyTools", "warehouse/stock");
+        when(ai.execute(any())).thenReturn(actions("{\"tool\":\"warehouse/stock\"}"),
+            "{\"isComplete\":true,\"finalAnswer\":\"Found\"}");
         assertThat(planner.execute(context("{}")).getMessage()).isEqualTo("Found");
         verify(mcp).listToolsForServer("warehouse");
         planner.setWriteTools("warehouse/stock");
@@ -863,9 +914,8 @@ class AgenticPlannerTest {
         verify(mcp).callTool("warehouse/stock", Map.of());
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"*", "ware*", "warehouse/*", "warehouse/st*"})
-    void wildcardDiscoversEligibleToolsAndLogsActualInvocation(String pattern, CapturedOutput output) {
+    @Test
+    void discoversExactExternalToolsAndLogsActualInvocation(CapturedOutput output) {
         var mcp = mock(MCPClientService.class);
         ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
         ReflectionTestUtils.setField(planner, "readOnlyTools", "lookup");
@@ -892,10 +942,10 @@ class AgenticPlannerTest {
                     : actions("{\"tool\":\"warehouse/stock\"}");
         });
 
-        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\",\"" + pattern + "\"]}")).getMessage())
+        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\",\"warehouse/stock\"]}")).getMessage())
                 .isEqualTo("Found");
         verify(mcp).listToolsForServer("warehouse");
-        verify(mcp, times("*".equals(pattern) ? 1 : 0)).listToolsForServer("another");
+        verify(mcp, never()).listToolsForServer("another");
         verify(mcp).callTool("warehouse/stock", Map.of());
         assertThat(output.getAll()).contains("event=tool_invoked tool=warehouse/stock type=MCP_EXTERNAL")
                 .doesNotContain("event=tool_invoked tool=lookup", "event=tool_invoked tool=warehouse/stock-write");
@@ -907,44 +957,41 @@ class AgenticPlannerTest {
             "{\"mcpServers\":{\"inventory\":{\"name\":\"warehouse\",\"url\":\"https://example.test/mcp\"},"
                 + "\"another\":{\"enabled\":false,\"url\":\"https://example.test/mcp\"}}}"
     })
-    void selectsEligibleToolsFromKnowledgeRegistration(String registrationData, CapturedOutput output) {
+    void knowledgeRegistrationDoesNotGrantAnyTools(String registrationData, CapturedOutput output) {
         var mcp = mock(MCPClientService.class);
         ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
         var registration = new Knowledge();
-        registration.setName("MCP_WAREHOUSE");
+        registration.setName("Warehouse / MCP ⚙");
         registration.setType(QueryType.MCP);
         registration.setData(registrationData);
-        var descriptor = new MCPToolDescriptor("MCP_WAREHOUSE", "Server registration", Map.of(), "MCP");
         var stock = new MCPToolDescriptor("warehouse/stock", "Stock lookup", Map.of(), "MCP_EXTERNAL");
         var writer = new MCPToolDescriptor("warehouse/update", "Stock update", Map.of(), "MCP_EXTERNAL");
         var unrelated = new MCPToolDescriptor("another/stock", "Unrelated lookup", Map.of(), "MCP_EXTERNAL");
         planner.setWriteTools("warehouse/update");
-        when(knowledge.GetByName("MCP_WAREHOUSE")).thenReturn(registration);
-        when(registry.getTool("MCP_WAREHOUSE")).thenReturn(descriptor);
+        when(knowledge.GetByName("Warehouse / MCP ⚙")).thenReturn(registration);
+        when(knowledge.GetByName("warehouse / mcp ⚙")).thenReturn(registration);
         var lookup = registry.getTool("lookup");
-        when(registry.listTools()).thenReturn(List.of(lookup, descriptor, stock, writer, unrelated));
+        when(registry.listTools()).thenReturn(List.of(lookup, stock, writer, unrelated));
         when(mcp.getRegisteredServers()).thenReturn(List.of("warehouse", "another"));
         when(mcp.isChatToolAllowed("warehouse", stock)).thenReturn(true);
         when(mcp.isChatToolAllowed("another", unrelated)).thenReturn(true);
         when(ai.execute(any())).thenAnswer(call -> {
             LLMRequest request = call.getArgument(0);
             String prompt = request.getUserPrompt();
-            assertThat(prompt).doesNotContain("MCP_WAREHOUSE: Server registration", "warehouse/update", "another/stock");
-            if (prompt.contains("lookup: Inventory lookup")) {
-                assertThat(prompt).doesNotContain("warehouse/stock");
-                return actions("{\"tool\":\"warehouse/stock\"}");
-            }
-            assertThat(prompt).contains("warehouse/stock: Stock lookup");
-            return "{\"isComplete\":true,\"finalAnswer\":\"Ready\"}";
+            assertThat(prompt).doesNotContain("Warehouse / MCP ⚙", "warehouse/update", "another/stock", "warehouse/stock");
+            return actions("{\"tool\":\"warehouse/stock\"}");
         });
 
         assertThat(planner.execute(context("""
-            {"allowedTools":["lookup"],"mcpRegistrations":["MCP_WAREHOUSE","MCP_MISSING"]}
+            {"allowedTools":["lookup"],"mcpRegistrations":["Warehouse / MCP ⚙","MCP_MISSING"]}
+            """)).getMessage()).contains("not allowed");
+        assertThat(planner.execute(context("""
+            {"mcpRegistrations":["Warehouse / MCP ⚙"]}
+            """)).getMessage()).contains("not allowed");
+        assertThat(planner.execute(context("""
+            {"mcpRegistrations":["warehouse / mcp ⚙"]}
             """)).getMessage()).contains("not allowed");
         verify(mcp, never()).callTool(eq("warehouse/stock"), any());
-        assertThat(planner.execute(context("""
-            {"mcpRegistrations":["MCP_WAREHOUSE"]}
-            """)).getMessage()).isEqualTo("Ready");
         verify(mcp, times(2)).listToolsForServer("warehouse");
         verify(mcp, never()).listToolsForServer("another");
         assertThat(output.getAll()).contains("Ignoring mcpRegistrations entry 'MCP_MISSING'");
@@ -967,46 +1014,29 @@ class AgenticPlannerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-            "{\"allowedTools\":[\"MCP_WAREHOUSE\",\"warehouse/stock\"]}",
-            "{\"userPrompt\":\"Use warehouse/stock from MCP_WAREHOUSE.\"}"
-    })
-    void skipsMcpRegistrationAndKeepsSelectedTool(String config, CapturedOutput output) {
+    @ValueSource(strings = {"A", "S"})
+    void rejectsMcpRegistrationEvenAlongsideAnAllowedExternalTool(String status, CapturedOutput output) {
         var mcp = mock(MCPClientService.class);
         ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
-        ReflectionTestUtils.setField(planner, "maxTools", 1);
         var registration = new MCPToolDescriptor("MCP_WAREHOUSE", "Server registration", Map.of(), "MCP");
         var stock = new MCPToolDescriptor("warehouse/stock", "Stock lookup", Map.of(), "MCP_EXTERNAL");
-        when(registry.getTool("MCP_WAREHOUSE")).thenReturn(registration);
+        if ("A".equals(status)) {
+            when(registry.getTool("MCP_WAREHOUSE")).thenReturn(registration);
+        } else {
+            when(registry.getStepOnlyTool("MCP_WAREHOUSE")).thenReturn(registration);
+        }
         when(registry.getTool("warehouse/stock")).thenReturn(stock);
-        when(registry.listTools()).thenReturn(List.of(registration, stock));
-        when(mcp.getRegisteredServers()).thenReturn(List.of("warehouse", "another"));
         when(mcp.isChatToolAllowed("warehouse", stock)).thenReturn(true);
-        when(mcp.callTool("warehouse/stock", Map.of())).thenReturn("Stock found");
-        when(ai.execute(any())).thenAnswer(call -> {
-            LLMRequest request = call.getArgument(0);
-            assertThat(request.getUserPrompt()).contains("warehouse/stock: Stock lookup")
-                    .doesNotContain("MCP_WAREHOUSE: Server registration");
-            return request.getUserPrompt().contains("Stock found")
-                    ? "{\"isComplete\":true,\"finalAnswer\":\"Found\"}" : actions("{\"tool\":\"warehouse/stock\"}");
-        });
-        var ctx = context(config);
-        ctx.getKnowledge().setType(QueryType.AGENTIC);
-        ctx.getKnowledge().setName("inventory-agent");
+        var ctx = context("{\"allowedTools\":[\"MCP_WAREHOUSE\",\"warehouse/stock\"]}");
 
-        assertThat(planner.execute(ctx).getMessage()).isEqualTo("Found");
-        assertThat(output.getAll()).contains("Ignoring MCP Knowledge entry 'MCP_WAREHOUSE'");
-        verify(mcp).listToolsForServer("warehouse");
-        verify(mcp, never()).listToolsForServer("another");
-        verify(mcp).callTool("warehouse/stock", Map.of());
+        assertThat(planner.execute(ctx).getMessage()).contains("not allowed or unavailable", "MCP_WAREHOUSE");
+        assertThat(output.getAll()).contains("Configured tool 'MCP_WAREHOUSE': missing or blocked tool type");
+        verifyNoInteractions(ai, factory, tool);
+        verify(mcp, never()).callTool(any(), any());
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {
-            "{\"allowedTools\":[\"MCP_WAREHOUSE\"]}",
-            "{\"userPrompt\":\"Use MCP_WAREHOUSE.\"}"
-    })
-    void mcpRegistrationAloneDoesNotEnableTools(String config) {
+    @Test
+    void promptMentionOfMcpRegistrationDoesNotEnableTools() {
         var registration = new MCPToolDescriptor("MCP_WAREHOUSE", "Server registration", Map.of(), "MCP");
         when(registry.getTool("MCP_WAREHOUSE")).thenReturn(registration);
         var lookup = registry.getTool("lookup");
@@ -1016,7 +1046,7 @@ class AgenticPlannerTest {
             assertThat(request.getUserPrompt()).doesNotContain("lookup: Inventory lookup", "MCP_WAREHOUSE: Server registration");
             return "{\"isComplete\":true,\"finalAnswer\":\"No tools selected\"}";
         });
-        var ctx = context(config);
+        var ctx = context("{\"userPrompt\":\"Use MCP_WAREHOUSE.\"}");
         ctx.getKnowledge().setType(QueryType.AGENTIC);
         ctx.getKnowledge().setName("inventory-agent");
 
@@ -1025,7 +1055,7 @@ class AgenticPlannerTest {
     }
 
     @Test
-    void exactToolKeepsItsCatalogSlotWhenWildcardAlsoMatches(CapturedOutput output) {
+    void onlyExactToolTakesTheCatalogSlot(CapturedOutput output) {
         ReflectionTestUtils.setField(planner, "maxTools", 1);
         var other = new MCPToolDescriptor("inventory", "Inventory request", Map.of(), "TOOL");
         var lookup = registry.getTool("lookup");
@@ -1041,20 +1071,20 @@ class AgenticPlannerTest {
             return request.getUserPrompt().contains("Stock found") ? "{\"isComplete\":true,\"finalAnswer\":\"Found\"}" : actions(LOOKUP);
         });
 
-        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\",\"*\"]}")).getMessage()).isEqualTo("Found");
+        assertThat(planner.execute(context("{\"allowedTools\":[\"lookup\"]}")).getMessage()).isEqualTo("Found");
         assertThat(output.getAll()).contains("event=tool_invoked tool=lookup type=TOOL");
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"*stock", "ware*house/*", "warehouse/**", "warehouse/*/stock"})
-    void rejectsUnsupportedWildcardPatterns(String pattern) {
+    @ValueSource(strings = {"*", "look*", "warehouse/*", "warehouse/st*", "*stock", "ware*house/*", "warehouse/**", "warehouse/*/stock"})
+    void neverExpandsWildcardLikeNames(String pattern) {
         assertThat(planner.execute(context("{\"allowedTools\":[\"" + pattern + "\"]}")).getMessage())
-                .contains("trailing wildcard patterns");
+                .contains("not allowed or unavailable");
         verifyNoInteractions(ai, factory, tool);
     }
 
     @Test
-    void configuredPromptDiscoversAndCallsOnlyTheNamedMcpTool() {
+    void configuredPromptCannotDiscoverOrCallNamedMcpTool() {
         var mcp = mock(MCPClientService.class);
         ReflectionTestUtils.setField(planner, "mcpClientService", mcp);
         ReflectionTestUtils.setField(planner, "readOnlyTools", "lookup");
@@ -1074,9 +1104,8 @@ class AgenticPlannerTest {
         ctx.getKnowledge().setType(QueryType.AGENTIC);
         ctx.getKnowledge().setName("inventory-agent");
 
-        assertThat(planner.execute(ctx).getMessage()).isEqualTo("Found");
-        verify(mcp).listToolsForServer(any());
-        verify(mcp).callTool("warehouse/stock", Map.of());
+        assertThat(planner.execute(ctx).getMessage()).contains("not allowed");
+        verifyNoInteractions(mcp);
     }
 
     @Test
@@ -1094,7 +1123,7 @@ class AgenticPlannerTest {
 
     @Test
     void isolatesInputsAndUsesOneResultContractForSyncAndStream() {
-        ExecutionContext ctx = context("{\"systemPrompt\":\"Use inventory terminology\"}");
+        ExecutionContext ctx = context("{\"systemPrompt\":\"Use inventory terminology\",\"allowedTools\":[\"lookup\"]}");
         var details = new Knowledge();
         details.setType(QueryType.TOOL);
         when(knowledge.GetByName("lookup")).thenReturn(details);

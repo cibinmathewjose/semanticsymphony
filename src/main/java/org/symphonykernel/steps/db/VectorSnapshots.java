@@ -21,6 +21,7 @@ import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.core.env.Environment;
 import org.symphonykernel.steps.db.JsonSqlCatalog.VectorColumn;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -42,6 +43,31 @@ public final class VectorSnapshots {
     private final Map<String, Loaded> indexes = new ConcurrentHashMap<>();
     private final Map<String, String> states = new ConcurrentHashMap<>();
 
+    /** Builds and verifies configured snapshot storage before starting background workers. */
+    public static VectorSnapshots open(Environment environment, String prefix, DataSource storage,
+                                       ObjectMapper mapper, EmbeddingModel model, boolean writer) {
+        String tableProperty = prefix + "table";
+        try {
+            String table = environment.getRequiredProperty(tableProperty).strip();
+            if (storage == null || model == null) {
+                throw new IllegalStateException("Missing snapshot datasource or embedding model");
+            }
+            var snapshots = new VectorSnapshots(storage, table, mapper, model,
+                    environment.getRequiredProperty(prefix + "model-revision"),
+                    Duration.ofMinutes(environment.getProperty(prefix + "max-age-minutes", Long.class, 2880L)));
+            snapshots.store.verifyAccess(writer);
+            return snapshots;
+        } catch (java.sql.SQLException | RuntimeException ex) {
+            String reason = ex instanceof java.sql.SQLException sql
+                ? "database access check failed (SQLState=" + sql.getSQLState() + ", code=" + sql.getErrorCode() + ")"
+                : ex.getMessage();
+            String message = "Cannot initialize vector snapshot storage for " + tableProperty
+                + " (writer=" + writer + "): " + reason;
+            LOG.error(message);
+            throw new IllegalStateException(message, ex);
+        }
+    }
+
     public VectorSnapshots(DataSource storage, String table, ObjectMapper mapper, EmbeddingModel model,
                            String modelRevision, Duration maxAge) {
         this(new JdbcVectorSnapshotStore(storage, table), mapper, model, modelRevision, maxAge);
@@ -61,12 +87,18 @@ public final class VectorSnapshots {
 
     public record Row(String digest, float[] vector) { }
     private record Loaded(long generation, String fingerprint, Instant checked, String hash, Map<String, Row> rows) { }
-    private record Hit(String key, double score) { }
+    public record Hit(String key, double score) { }
     @FunctionalInterface
     public interface Source { Connection open() throws Exception; }
+    @FunctionalInterface
+    public interface TextSource { Map<String, String> read() throws Exception; }
 
     public String fingerprint(VectorColumn column, String sourceRevision) {
         return hash(("v1\n" + modelRevision + "\n" + sourceRevision + "\n" + column).getBytes(StandardCharsets.UTF_8));
+    }
+
+    public String textFingerprint(String sourceRevision) {
+        return textDigest("text-v1\n" + modelRevision.length() + ":" + modelRevision + sourceRevision);
     }
 
     public void retain(java.util.Set<String> keys) {
@@ -75,7 +107,10 @@ public final class VectorSnapshots {
     }
 
     public void restore(VectorColumn column, String fingerprint) throws Exception {
-        String key = column.snapshotKey();
+        restore(column.snapshotKey(), fingerprint);
+    }
+
+    public void restore(String key, String fingerprint) throws Exception {
         Loaded previous = indexes.get(key);
         var snapshot = store.read(key, previous != null && previous.fingerprint.equals(fingerprint) ? previous.generation : -1);
         if (snapshot == null || !fingerprint.equals(snapshot.fingerprint()) || !fresh(snapshot.checked())) {
@@ -96,7 +131,10 @@ public final class VectorSnapshots {
     }
 
     public void reconcile(VectorColumn column, String fingerprint, Source source) throws Exception {
-        String key = column.snapshotKey();
+        reconcileText(column.snapshotKey(), fingerprint, () -> readColumn(column, source));
+    }
+
+    public void reconcileText(String key, String fingerprint, TextSource source) throws Exception {
         String lease = store.acquire(key);
         if (lease == null) {
             status(key, "LEASE_BUSY", 0, 0);
@@ -115,52 +153,31 @@ public final class VectorSnapshots {
                     status(key, "INVALID_SNAPSHOT", existing.generation(), 0);
                 }
             }
-            // Single consistent SELECT detects hard deletes and late commits on the next scan.
-            Map<String, String> current = new TreeMap<>();
-            try (Connection connection = source.open()) {
-                connection.setReadOnly(true);
-                try (var stmt = connection.prepareStatement("SELECT " + column.rowKey() + "," + column.column()
-                        + " FROM " + column.view() + " WHERE " + column.column() + " IS NOT NULL")) {
-                    stmt.setQueryTimeout(30);
-                    stmt.setMaxRows(MAX_ROWS + 1);
-                    stmt.setFetchSize(200);
-                    try (var rows = stmt.executeQuery()) {
-                        int count = 0;
-                        while (rows.next()) {
-                            String id = rows.getString(1);
-                            if (++count > MAX_ROWS || id == null || id.length() > 200 || current.containsKey(id)) {
-                                throw new IOException("Vector source exceeds limits or row key is invalid");
-                            }
-                            try (var reader = rows.getCharacterStream(2)) {
-                                char[] text = new char[MAX_TEXT + 1];
-                                int length = 0;
-                                for (int n; reader != null && length < text.length
-                                        && (n = reader.read(text, length, text.length - length)) > 0; length += n) { }
-                                if (length > MAX_TEXT) throw new IOException("Vector source text exceeds limit");
-                                current.put(id, new String(text, 0, length));
-                            }
-                        }
-                    }
-                }
-            }
+            Map<String, String> current = source.read();
+            if (current.size() > MAX_ROWS) throw new IOException("Vector source exceeds row limit");
             Map<String, Row> next = new TreeMap<>();
             List<String> changed = new ArrayList<>();
             Map<String, String> digests = new TreeMap<>();
             for (var entry : current.entrySet()) {
+                if (entry.getKey() == null || entry.getKey().length() > 200 || entry.getValue() == null
+                        || entry.getValue().length() > MAX_TEXT) {
+                    throw new IOException("Vector source exceeds limits or row key is invalid");
+                }
                 if (entry.getValue().isBlank()) continue;
-                String digest = hash(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                String digest = textDigest(entry.getValue());
                 digests.put(entry.getKey(), digest);
                 Row existingRow = old.get(entry.getKey());
                 if (existingRow != null && digest.equals(existingRow.digest())) next.put(entry.getKey(), existingRow);
                 else changed.add(entry.getKey());
             }
             String digest = hash(mapper.writeValueAsBytes(digests));
-                    if (existing != null && decoded && digest.equals(existing.digest())
-                        && old.size() == digests.size() && changed.isEmpty()) {
+            if (existing != null && decoded && digest.equals(existing.digest())
+                    && old.size() == digests.size() && changed.isEmpty()) {
                 store.publish(key, lease, fingerprint, digest, null, null);
                 status(key, "UNCHANGED", existing.generation(), next.size());
                 return;
             }
+            changed.sort(null);
             for (int offset = 0; offset < changed.size(); offset += 32) {
                 var batch = changed.subList(offset, Math.min(offset + 32, changed.size()));
                 var vectors = model.embed(batch.stream().map(current::get).toList());
@@ -182,27 +199,79 @@ public final class VectorSnapshots {
         }
     }
 
+    private static Map<String, String> readColumn(VectorColumn column, Source source) throws Exception {
+        // Single consistent SELECT detects hard deletes and late commits on the next scan.
+        Map<String, String> current = new TreeMap<>();
+        try (Connection connection = source.open()) {
+            connection.setReadOnly(true);
+            try (var stmt = connection.prepareStatement("SELECT " + column.rowKey() + "," + column.column()
+                    + " FROM " + column.view() + " WHERE " + column.column() + " IS NOT NULL")) {
+                stmt.setQueryTimeout(30);
+                stmt.setMaxRows(MAX_ROWS + 1);
+                stmt.setFetchSize(200);
+                try (var rows = stmt.executeQuery()) {
+                    while (rows.next()) {
+                        String id = rows.getString(1);
+                        if (current.size() >= MAX_ROWS || id == null || id.length() > 200 || current.containsKey(id)) {
+                            throw new IOException("Vector source exceeds limits or row key is invalid");
+                        }
+                        try (var reader = rows.getCharacterStream(2)) {
+                            char[] text = new char[MAX_TEXT + 1];
+                            int length = 0;
+                            for (int n; reader != null && length < text.length
+                                    && (n = reader.read(text, length, text.length - length)) > 0; length += n) { }
+                            if (length > MAX_TEXT) throw new IOException("Vector source text exceeds limit");
+                            current.put(id, new String(text, 0, length));
+                        }
+                    }
+                }
+            }
+        }
+        return current;
+    }
+
     public boolean ready(VectorColumn column, String fingerprint) {
-        return usable(indexes.get(column.snapshotKey()), fingerprint);
+        return ready(column.snapshotKey(), fingerprint);
+    }
+
+    public boolean ready(String key, String fingerprint) {
+        return usable(indexes.get(key), fingerprint);
     }
 
     public List<String> rank(VectorColumn column, String fingerprint, String phrase, java.util.Set<String> eligible, int limit)
             throws IOException {
-        Loaded loaded = indexes.get(column.snapshotKey());
+        return rank(column.snapshotKey(), fingerprint, phrase, eligible, null, Double.NEGATIVE_INFINITY, limit)
+            .stream().map(Hit::key).toList();
+        }
+
+        /** Scores only entries that still have the same text in the live catalog. */
+        public List<Hit> rankText(String key, String fingerprint, String phrase, Map<String, String> currentDigests,
+                      double threshold, int limit) throws IOException {
+        return rank(key, fingerprint, phrase, currentDigests.keySet(), currentDigests, threshold, limit);
+        }
+
+        private List<Hit> rank(String key, String fingerprint, String phrase, java.util.Set<String> eligible,
+                   Map<String, String> currentDigests, double threshold, int limit) throws IOException {
+        Loaded loaded = indexes.get(key);
         if (!usable(loaded, fingerprint)) throw new IOException(UNAVAILABLE);
         if (eligible.isEmpty() || loaded.rows.isEmpty()) return List.of();
-        float[] query = normalize(model.embed(phrase));
+        float[] query = null;
         List<Hit> hits = new ArrayList<>();
         for (String id : eligible) {
             Row row = loaded.rows.get(id);
-            if (row == null) continue;
+            if (row == null || currentDigests != null && !row.digest().equals(currentDigests.get(id))) continue;
+            if (query == null) query = normalize(org.symphonykernel.ai.RequestTokenUsage.embedQuery(model, phrase));
             if (query.length != row.vector.length) throw new IOException("Embedding dimension mismatch");
             double score = 0;
             for (int i = 0; i < query.length; i++) score += (double) query[i] * row.vector[i];
-            hits.add(new Hit(id, score));
+            if (score >= threshold) hits.add(new Hit(id, score));
         }
         return hits.stream().sorted(Comparator.comparingDouble(Hit::score).reversed().thenComparing(Hit::key))
-                .limit(limit).map(Hit::key).toList();
+                .limit(limit).toList();
+    }
+
+    public static String textDigest(String text) {
+        return hash(text.getBytes(StandardCharsets.UTF_8));
     }
 
     public void failure(String key, long elapsedMillis, Exception exception) {
